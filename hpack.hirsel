@@ -19,7 +19,9 @@ pub type Listing: codec + send {
 pub type Verified: send {
     digest: String,
     index: u64,
-    listings: List[Listing]
+    listings: List[Listing],
+    build_records: bool,
+    test_verdicts: bool,
 }
 
 pub type Error: send = Layout | Signature | Digest | Kind
@@ -123,6 +125,30 @@ fn verified_seal(b: Bytes, key: Bytes, index: u64, tail: u64) -> Result[(), Erro
     Ok(())
 }
 
+// The S1 verdict record uses fixed-width encoding: schema 1, the lookup key,
+// two counted lists of 32-byte provenance IDs, and four (SHA-256, u64) blobs.
+fn is_test_verdict(b: Bytes, row: u64, at: u64, size: u64) -> bool noalloc {
+    let evidence_size: u64 = 4 * (32 + 8)
+    if size < 4 + 32 + 2 * 8 + evidence_size || le(b, at, 4) != 1 || byte_order(b, row + 8, at + 4,
+        32) != 0 {
+        return false
+    }
+    let end = at + size - evidence_size
+    let mut cursor = at + 4 + 32
+    for _i in 0u64 .. 2 {
+        if end - cursor < 8 {
+            return false
+        }
+        let count = le(b, cursor, 8)
+        cursor += 8
+        if count > (end - cursor) / 32 {
+            return false
+        }
+        cursor += count * 32
+    }
+    cursor == end
+}
+
 pub fn verify(b: Bytes, key: Bytes, catalog: bool) -> Result[Verified, Error] {
     let size = list.len(b)
     if size < HEAD + TAIL || list.slice(b, 0, 8) != b"HIRSELPK" || le(b, 8, 4) != 1 || le(b, 12,
@@ -151,6 +177,8 @@ pub fn verify(b: Bytes, key: Bytes, catalog: bool) -> Result[Verified, Error] {
     }
     verified_seal(b, key, index, tail)?
     let mut listings: List[Listing] = list.new()
+    let mut build_records = false
+    let mut test_verdicts = false
     let mut bucket = 0u64
     let mut payload_end = HEAD
     for i in 0u64 .. rows {
@@ -193,13 +221,19 @@ pub fn verify(b: Bytes, key: Bytes, catalog: bool) -> Result[Verified, Error] {
             if start < HEAD || start > listed_size || listed_size - start < TAIL {
                 return Error(Layout)
             }
-            list.push(mut listings, Listing(name: name(b, row + 8), size: listed_size,
-                index: start))
+            list.push(mut listings,
+                Listing(name: name(b, row + 8), size: listed_size, index: start))
         } else if kind == BLOB {
             if byte_order(b, row + 8, hash_at, 32) != 0 {
                 return Error(Digest)
             }
-        } else if kind != RECORD {
+        } else if kind == RECORD {
+            if is_test_verdict(b, row, at, stored) {
+                test_verdicts = true
+            } else {
+                build_records = true
+            }
+        } else {
             return Error(Kind)
         }
     }
@@ -212,5 +246,5 @@ pub fn verify(b: Bytes, key: Bytes, catalog: bool) -> Result[Verified, Error] {
         }
         bucket += 1
     }
-    Ok(Verified(digest: digest(b), index, listings: take listings))
+    Ok(Verified(digest: digest(b), index, listings: take listings, build_records, test_verdicts))
 }

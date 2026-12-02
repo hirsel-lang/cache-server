@@ -139,9 +139,18 @@ def main():
     evidence = b"fixture verdict evidence"
     evidence_address = digest(evidence)
     verdict_key = framed(b"hirsel.test-pass.v3", bytes(32), b"")
-    verdict_payload = evidence_address + u64(len(evidence))
-    verdict, verdict_index = pack([(verdict_key, 1, verdict_payload),
-                                  (evidence_address, 5, evidence)], signer=TESTER)
+    # Compiler S1 fixed encoding: schema, lookup key, builder and checker sets,
+    # then stdout, stderr, laws and coverage blob references.
+    provenance = u64(1) + builder + u64(1) + digest(b"checker")
+    blob = evidence_address + u64(len(evidence))
+    verdict_payload = struct.pack("<I", 1) + verdict_key + provenance + blob * 4
+    verdict_rows = [(verdict_key, 1, verdict_payload), (evidence_address, 5, evidence)]
+    verdict, verdict_index = pack(verdict_rows, signer=TESTER)
+    builder_verdict, _ = pack(verdict_rows)
+    build_row = (digest(b"build record key"), 1, b"artifact record")
+    builder_mixed, _ = pack([build_row, *verdict_rows])
+    builder_build, _ = pack([build_row])
+    tester_build, _ = pack([build_row], signer=TESTER)
     verdict_catalog, _ = pack([(digest(verdict), 6, u64(len(verdict)) + u64(verdict_index))],
                               signer=TESTER)
     cross_listing, _ = pack([(digest(valid), 6, u64(len(valid)) + u64(index))],
@@ -160,18 +169,18 @@ def main():
         {"kty": "OKP", "crv": "Ed25519", "kid": "rotation-ed", "x": base64url(public(TESTER))},
     ]}
     source += "const ROTATED_JWKS: String = " + json.dumps(json.dumps(rotated_jwks)) + "\n"
-    evidence_at = 24
-    for _name, _kind, row in sorted([(verdict_key, 1, verdict_payload),
-                                     (evidence_address, 5, evidence)]):
-        if row == evidence:
-            break
-        evidence_at += len(row) + (-len(row) % 8)
-    source += f'const EVIDENCE_RANGE: FrozenBytes = b"bytes={evidence_at}-{evidence_at + len(evidence) - 1}"\n'
+    at = 24
+    for _name, kind, row in sorted(verdict_rows):
+        label = "VERDICT" if kind == 1 else "EVIDENCE"
+        source += f'const {label}_RANGE: FrozenBytes = b"bytes={at}-{at + len(row) - 1}"\n'
+        at += len(row) + (-len(row) % 8)
 
     for name, data in dict(
         PUBLIC_KEY=PUBLIC, TESTER_KEY=public(TESTER), PACK=valid, CATALOG=catalog,
         WRONG_LISTING=wrong_listing, VERDICT_PACK=verdict,
-        VERDICT_CATALOG=verdict_catalog, CROSS_ROLE_LISTING=cross_listing,
+        VERDICT_CATALOG=verdict_catalog, VERDICT_PAYLOAD=verdict_payload,
+        BUILDER_VERDICT=builder_verdict, BUILDER_MIXED=builder_mixed,
+        BUILDER_BUILD=builder_build, TESTER_BUILD=tester_build, CROSS_ROLE_LISTING=cross_listing,
         EMPTY_CATALOG=empty, BAD_SIGNATURE=bad_signature, BAD_BODY=valid[:24]+b"!"+valid[25:],
         BAD_OFFSET=bad_offset, BAD_KIND=bad_kind, WIDE_PACK=wide, ORPHAN=orphan, THIRD_PACK=third,
         WRITE_JWT=jwt(), READ_JWT=jwt(ref="refs/pull/42/merge", event_name="pull_request",
@@ -187,7 +196,10 @@ def main():
         WRONG_ALG_JWT=jwt(alg="HS256"), NONE_ALG_JWT=jwt(alg="none", signer=None),
     ).items():
         source += binary(name, data)
-        if name in {"PACK", "WIDE_PACK", "ORPHAN", "THIRD_PACK", "VERDICT_PACK"} or name.startswith("BAD_"):
+        if name in {
+            "PACK", "WIDE_PACK", "ORPHAN", "THIRD_PACK", "VERDICT_PACK", "BUILDER_VERDICT",
+            "BUILDER_MIXED", "BUILDER_BUILD", "TESTER_BUILD",
+        } or name.startswith("BAD_"):
             source += f'const {name}_NAME: String = "{digest(data).hex()}"\n'
     Path(__file__).with_name("fixtures.hirsel").write_text(source)
 

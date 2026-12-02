@@ -56,8 +56,8 @@ pub fn open_oidc(take issuer: String, take audience: String, take source: KeyFil
     let Some(take keys) = load_keys(source) else {
         return None
     }
-    Some(Oidc(issuer: take issuer, audience: take audience, source: take source, keys: latest.new(
-        arc.new(KeySet(public_keys: Some(take keys)))), workload: take workload))
+    Some(Oidc(issuer: take issuer, audience: take audience, source: take source,
+        keys: latest.new(arc.new(KeySet(public_keys: Some(take keys)))), workload: take workload))
 }
 
 fn share_oidc(o: Oidc) -> Oidc {
@@ -100,14 +100,14 @@ pub fn start_refresh(policy: Policy, tasks: Tasks, clock: Clock, err: Stderr) ->
         return None
     }
     let next = std.clock.deadline_after_ms(host.mono_ns(clock), o.source.refresh_ms)
-    Some(task.spawn(tasks, bytes 2097152, Refresh(clock, source: clone(o.source),
-        keys: latest.handle(o.keys), next, err), refresh))
+    Some(task.spawn(tasks, bytes 2097152,
+        Refresh(clock, source: clone(o.source), keys: latest.handle(o.keys), next, err), refresh))
 }
 
 // These tags are computed from operator-provided Secret grants at startup.
 pub fn token_tag(token: Secret) -> Result[Inline[u8, 32], ()] {
     let tag = secret.hmac_sha256(token, b"hirsel.cache-server.bearer.v1") ?=> |_| ()
-    let mut fixed: Inline[u8, 32] =[0u8; 32]
+    let mut fixed: Inline[u8, 32] = [0u8; 32]
     for i in 0u64 .. 32 {
         fixed[i] = tag[i]
     }
@@ -144,8 +144,8 @@ fn oidc_access(policy: Oidc, raw: Bytes, r: Region, now: u64) -> Option[Access] 
     }
     let algorithms = std.jwt.Allow(first: Rs256, rest: [Es256, EdDsa])
     let now_secs = now / 1000
-    let rules = std.jwt.Rules(allow: take algorithms, now_secs, leeway_secs: 15, iss: Some(clone(
-        policy.issuer)), aud: Some(clone(policy.audience)), require_exp: true)
+    let rules = std.jwt.Rules(allow: take algorithms, now_secs, leeway_secs: 15,
+        iss: Some(clone(policy.issuer)), aud: Some(clone(policy.audience)), require_exp: true)
     let Ok(jwt) = std.jwt.verify_jwt_public(compact, rules, public) else {
         return None
     }

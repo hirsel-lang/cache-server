@@ -123,8 +123,8 @@ fn policy(cfg: Settings, directory: Dir, read: Secret, write: Secret) -> Result[
     let oidc = if let Some(o) = cfg.oidc {
         let source = authority.KeyFile(directory, path: clone(o.jwks), max_bytes: cfg.config_bytes,
             refresh_ms: o.jwks_refresh_ms)
-        let workload = authority.Workload(repository_id: clone(o.repository_id), workflow: clone(
-            o.workflow), write_ref: clone(o.write_ref))
+        let workload = authority.Workload(repository_id: clone(o.repository_id),
+            workflow: clone(o.workflow), write_ref: clone(o.write_ref))
         let Some(take loaded) = authority.open_oidc(clone(o.issuer), clone(o.audience), take source,
             take workload) else {
             return Error(invalid)
@@ -153,8 +153,8 @@ fn policy(cfg: Settings, directory: Dir, read: Secret, write: Secret) -> Result[
 
 fn open_client(cfg: Settings, net: Net, tasks: Tasks, clock: Clock, random: Random, key: Secret,
     prefix: String, lane_count: u64) -> Result[s3.Client, Exit] waits {
-    let bucket = s3.Bucket(endpoint: clone(cfg.bucket_endpoint), aws_region: clone(
-        cfg.bucket_region), bucket: clone(cfg.bucket_name),
+    let bucket = s3.Bucket(endpoint: clone(cfg.bucket_endpoint),
+        aws_region: clone(cfg.bucket_region), bucket: clone(cfg.bucket_name),
         prefix: "\(cfg.bucket_prefix)/\(prefix)/", style: Path)
     let lanes = s3.LaneConfig(requested_lanes: lane_count, lane_bytes: cfg.lane_bytes)
     let credentials = std.cred.from_secret(clone(cfg.access_key_id), secret.share(key), "")
@@ -213,17 +213,18 @@ fn serve(cfg: Settings, directory: Dir, net: Net, clock: Clock, random: Random, 
     if cfg.adopt_store {
         let mut attempt: Bytes = list.with_capacity(16)
         host.random(random, mut attempt)
-        opening.claim_auth = Some(store.ClaimAuth(expect: None, attempt: take attempt,
-            class: Adopt))
+        opening.claim_auth = Some(store.ClaimAuth(expect: None, expect_progress: None,
+            attempt: take attempt, class: Adopt))
     }
-    let db = store.open_authority(tasks, store.object_authority(take metadata, "bucket",
-        cfg.object_ms), clock, random, take opening) ?=> |store.Refusal(..)| Exit(status: 74)
+    let db = store.open_authority(tasks,
+        store.object_authority(take metadata, "bucket", cfg.object_ms), clock, random,
+        take opening) ?=> |store.Refusal(..)| Exit(status: 74)
     let (take listener, _) = host.listen(net, address, cfg.backlog) ?=> |_| Exit(status: 74)
     let mut listeners: List[Listener] = list.new()
     list.push(mut listeners, take listener)
     let (to, stop): (Sender[u64], Receiver[u64]) = channel.new(1)
-    let mut timer = task.spawn(tasks, bytes 4096, StopBridge(signal: take signal, deadline: take to,
-        clock, drain_ms: cfg.drain_ms), bridge)
+    let mut timer = task.spawn(tasks, bytes 4096,
+        StopBridge(signal: take signal, deadline: take to, clock, drain_ms: cfg.drain_ms), bridge)
     let ended = place.serve(take listeners, take server, take db, take packs, take settings, clock,
         random, tasks, err, take stop)
     task.cancel(mut timer)

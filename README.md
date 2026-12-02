@@ -46,8 +46,11 @@ encoded as hexadecimal strings. Either list may be empty. Builders own
 artifact catalogs and trusted testers own test verdict catalogs. Clients use
 the domain `hirsel.depot-verdict-scope.v1` for verdict catalogs. The Depot
 checks the signing key against the key ID in the catalog path and requires
-every pack reference to have that owner. The compiler decodes logical
-`Kind::TestVerdict` records and verifies their evidence and provenance.
+every pack reference to have that owner. It returns 403 before storage
+admission if a builder signs a logical `Kind::TestVerdict` record or a trusted
+tester signs an artifact record. The signing key determines the role, and the
+scope digest partitions catalogs within that key's namespace. The compiler
+verifies verdict evidence and provenance.
 
 Enable the static token grants with `static_read` and `static_write`. For
 GitHub Actions OIDC, set `oidc` with `issuer`, `audience`, `jwks`,

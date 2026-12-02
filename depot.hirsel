@@ -311,7 +311,7 @@ fn set_pack(mut d: Depot, path: String, row: Pack, state: PackState) -> Result[(
     next.state = state
     let committed = store.run(mut d.db, None, (store.copy_env(d.tables), clone(path), take next),
         fn(mut tx: store.Tx, input: (Tables, String, Pack)) -> Result[(), Error] {
-        store.put(mut tx, input.0 .packs, input.1, input.2) ?=> |_| Storage
+        store.put(mut tx, input.0.packs, input.1, input.2) ?=> |_| Storage
         Ok(())
     })
     settle(mut d.db, take committed)
@@ -363,8 +363,8 @@ fn read_pack(d: Depot, name: String) -> Result[Option[Pack], Error] waits {
 fn read_catalog(d: Depot, builder: String, scope: String, head: bool, want: std.http_range.Want,
     unchanged: Option[Bytes], if_range: Option[Bytes]) -> Result[Answer, Error] waits {
     let reader = store.reader(d.db, 0) ?=> |_| Storage
-    let Some(row) = store.get(reader, store.snapshot(d.db), d.tables.catalogs, catalog_key(builder,
-        scope)) ?=> |_| Storage else {
+    let Some(row) = store.get(reader, store.snapshot(d.db), d.tables.catalogs,
+        catalog_key(builder, scope)) ?=> |_| Storage else {
         return Ok(empty(404))
     }
     let mut answer = read_answer(list.len(row.body), row.digest, head, want, unchanged, if_range)
@@ -402,20 +402,20 @@ fn expire(mut d: Depot, key: String, now: u64) -> Result[(), Error] waits {
     let Some((builder, _)) = std.string.split_once(key, "/") else {
         return Error(Storage)
     }
-    let expired = store.run(mut d.db, None, (store.copy_env(d.tables), clone(key), string.from(
-        builder), now), fn(mut tx: store.Tx, input: (Tables, String, String, u64)) -> Result[(),
-        Error] {
-        let Some(row) = store.fetch(tx, input.0 .catalogs, input.1) ?=> |_| Storage else {
+    let expired = store.run(mut d.db, None,
+        (store.copy_env(d.tables), clone(key), string.from(builder), now), fn(mut tx: store.Tx,
+        input: (Tables, String, String, u64)) -> Result[(), Error] {
+        let Some(row) = store.fetch(tx, input.0.catalogs, input.1) ?=> |_| Storage else {
             return Ok(())
         }
         for entry in row.entries {
             reference(mut tx, input.0, entry, input.2, input.3, false)?
         }
-        let total = byte_count(tx, input.0 .catalog_bytes)?
+        let total = byte_count(tx, input.0.catalog_bytes)?
         let size = list.len(row.body)
         assert(total >= size)
-        store.cell_set(mut tx, input.0 .catalog_bytes, total - size) ?=> |_| Storage
-        let _ = store.delete(mut tx, input.0 .catalogs, input.1) ?=> |_| Storage
+        store.cell_set(mut tx, input.0.catalog_bytes, total - size) ?=> |_| Storage
+        let _ = store.delete(mut tx, input.0.catalogs, input.1) ?=> |_| Storage
         Ok(())
     })
     settle(mut d.db, take expired)
@@ -424,10 +424,10 @@ fn expire(mut d: Depot, key: String, now: u64) -> Result[(), Error] waits {
 fn remove_pack(mut d: Depot, key: String, row: Pack) -> Result[(), Error] waits {
     let removed = store.run(mut d.db, None, (store.copy_env(d.tables), clone(key), row.size), fn(
         mut tx: store.Tx, input: (Tables, String, u64)) -> Result[(), Error] {
-        let total = byte_count(tx, input.0 .admitted)?
+        let total = byte_count(tx, input.0.admitted)?
         assert(total >= input.2)
-        store.cell_set(mut tx, input.0 .admitted, total - input.2) ?=> |_| Storage
-        let _ = store.delete(mut tx, input.0 .packs, input.1) ?=> |_| Storage
+        store.cell_set(mut tx, input.0.admitted, total - input.2) ?=> |_| Storage
+        let _ = store.delete(mut tx, input.0.packs, input.1) ?=> |_| Storage
         Ok(())
     })
     settle(mut d.db, take removed)
@@ -535,8 +535,8 @@ fn erase(mut client: s3.Client, key: String, object_ms: u64) -> TransferResult w
 fn worker(take work: Work) waits {
     let Work(index, client: take requests, mailbox: take inbox, finished: take finished,
         wake: take wake, object_ms, clock) = take work
-    let notified = result.unwrap(WorkerExit(notify: channel.sender(finished), wake: channel.sender(
-        wake)))
+    let notified = result.unwrap(
+        WorkerExit(notify: channel.sender(finished), wake: channel.sender(wake)))
     let mut client = s3.attach(take requests, None)
     let opener = s3.opener(client)
     while let Ok(take job) = channel.receive(inbox) {
@@ -639,8 +639,8 @@ fn service(mut d: Depot, mut workers: List[Worker], take request: Request) -> Op
                 return Some(Request(query: take read, deadline, result: take reply))
             }
             let Pack(object: take object, ..) = take row
-            dispatch(mut workers[index], Reading(take name), Download(take object, take info,
-                take reply, budget, deadline))
+            dispatch(mut workers[index], Reading(take name),
+                Download(take object, take info, take reply, budget, deadline))
         },
         Read(CatalogPath(take builder, take scope), head, want, take unchanged, take if_range) => {
             send_answer(reply, read_catalog(d, builder, scope, head, want, unchanged, if_range))
@@ -664,8 +664,8 @@ fn service(mut d: Depot, mut workers: List[Worker], take request: Request) -> Op
             match reserve_pack(mut d, name, pending) {
                 Ok(Reserved) => {
                     let object: String = clone(pending.object)
-                    dispatch(mut workers[index], Writing(take name, take pending, take reply), Put(
-                        take object, take body, take slot, budget))
+                    dispatch(mut workers[index], Writing(take name, take pending, take reply),
+                        Put(take object, take body, take slot, budget))
                 },
                 Ok(Abandoned(take row)) => {
                     let key: String = clone(name)
@@ -756,8 +756,8 @@ fn collect_pack(mut d: Depot, mut workers: List[Worker], mut cursor: Option[Stri
             set_pack(mut d, key, row, Retired)?
             cursor = Some(clone(key))
             let object: String = clone(row.object)
-            dispatch(mut workers[index], Removing(take key, take row, None), EraseObject(
-                take object))
+            dispatch(mut workers[index], Removing(take key, take row, None),
+                EraseObject(take object))
             return Ok(false)
         }
     }
@@ -773,8 +773,8 @@ pub fn run(take depot: Depot, take requests: Receiver[Message], inbox: Sender[Me
     }
     // Each worker can report at most one completion before we give it more work,
     // plus one notice if it stops unexpectedly.
-    let (done, completed): (Sender[TransferEvent], Receiver[TransferEvent]) = channel.new(list.len(
-        clients) * 2)
+    let (done, completed): (Sender[TransferEvent], Receiver[TransferEvent]) = channel.new(
+        list.len(clients) * 2)
     let mut workers: List[Worker] = list.with_capacity(list.len(clients))
     for take client in take clients {
         let (to, from): (Sender[Transfer], Receiver[Transfer]) = channel.new(1)
