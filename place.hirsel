@@ -6,9 +6,10 @@ pub type Limits: shareable + send {
     connection_state_bytes: u64,
 }
 
-pub type Config: shareable + send {
+pub type Config: send {
     auth: authority.Policy,
     builders: List[Bytes],
+    trusted_testers: List[Bytes],
     http: std.http.Config,
     limits: Limits,
     retention: depot.Policy,
@@ -17,6 +18,7 @@ pub type Config: shareable + send {
 type State: send {
     auth: authority.Policy,
     builders: List[(String, Bytes)],
+    testers: List[(String, Bytes)],
     output: Sender[depot.Request],
     clock: Clock,
     limits: Limits,
@@ -87,12 +89,13 @@ fn condition(req: std.http.Request, catalog: bool) -> Result[depot.Condition, u1
     Error(428)
 }
 
-fn find_signer(state: State, body: Bytes, path: depot.Target) -> Option[(String, hpack.Verified)] {
+fn verify_upload(keys: List[(String, Bytes)], body: Bytes, path: depot.Target) -> Option[(String,
+    hpack.Verified)] {
     let catalog = match path {
         CatalogPath(_, _) => true,
         PackPath(_) => false,
     }
-    for (id, key) in state.builders {
+    for (id, key) in keys {
         if let CatalogPath(named, _) = path {
             if named != id {
                 continue
@@ -103,6 +106,15 @@ fn find_signer(state: State, body: Bytes, path: depot.Target) -> Option[(String,
         }
     }
     None
+}
+
+fn find_signer(state: State, body: Bytes, path: depot.Target) -> Option[(String, hpack.Verified)] {
+    // The catalog's name is (key id, scope digest). The digest is opaque here;
+    // a key can write only its own namespace, whose role is set at admission.
+    if let Some(take builder) = verify_upload(state.builders, body, path) {
+        return Some(take builder)
+    }
+    verify_upload(state.testers, body, path)
 }
 
 fn ingest(req: std.http.Request, mut wire: std.http.Responder, state: State,
@@ -163,7 +175,7 @@ fn response(take outcome: depot.Answer, head: bool) -> Result[std.http.Outcome,
         std.http.header(mut res, b"content-type", b"application/octet-stream")?
     }
     if status == 206 || status == 416 {
-        std.http.header(mut res, b"content-range", std.http_object.content_range(size, range))?
+        std.http.header(mut res, b"content-range", std.http_range.content_range(size, range))?
     }
     Ok(Reply(take res))
 }
@@ -187,11 +199,11 @@ fn handle(req: std.http.Request, r: Region, mut wire: std.http.Responder, state:
             Error(status) => return response(depot.empty(status), head),
         }
     } else {
-        let wanted: std.object.Want = if std.http.field_at(req, b"range", 1) != None ||
+        let wanted: std.http_range.Want = if std.http.field_at(req, b"range", 1) != None ||
             std.http.field_at(req, b"if-range", 1) != None {
             Whole
         } else if let Some(raw) = std.http.field(req, b"range") {
-            match std.http_object.parse_range(raw) {
+            match std.http_range.parse_range(raw) {
                 Some(want) => want,
                 None => Whole
             }
@@ -241,8 +253,9 @@ fn serve_http(take job: Server) -> Result[(), Error] waits {
         state: take state, connection_state_bytes, stop: take stop) = take job
     let factory: scoped[view] fn() -> std.http.ConnectionPlan[State, ()] = fn() ->
         std.http.ConnectionPlan[State, ()] {
-        let local = State(auth: clone(state.auth), builders: clone(state.builders),
-            output: channel.sender(state.output), clock, limits: clone(state.limits))
+        let local = State(auth: authority.share(state.auth), builders: clone(state.builders),
+            testers: clone(state.testers), output: channel.sender(state.output), clock,
+            limits: clone(state.limits))
         std.http.ConnectionPlan(state: take local, retire: None)
     }
     std.http.serve_connection_ingress(take ingress, clock, tasks, err, take http, take router,
@@ -263,15 +276,30 @@ fn oidc_configured(auth: authority.Policy) -> bool noalloc {
     }
 }
 
+fn admit(keys: List[Bytes], mut seen: std.set.Set[String]) -> Result[List[(String, Bytes)], Error] {
+    let mut admitted: List[(String, Bytes)] = list.with_capacity(list.len(keys))
+    for key in keys {
+        if list.len(key) != 32 || ed25519.weak_point(key) {
+            return Error(Configuration)
+        }
+        let id = hpack.builder_id(key)
+        if !std.set.insert(mut seen, clone(id)) {
+            return Error(Configuration)
+        }
+        list.push(mut admitted, (take id, clone(key)))
+    }
+    Ok(take admitted)
+}
+
 pub fn serve(take listeners: List[Listener], take tls: std.https.Server, take db: store.Db,
-    take objects: std.object.Client, config: Config, clock: Clock, random: Random, tasks: Tasks,
+    take objects: s3.Client, take config: Config, clock: Clock, random: Random, tasks: Tasks,
     err: Stderr, take stop: Receiver[u64]) -> Result[(), Error] waits {
     let limits = config.limits
     if limits.pack_bytes == 0 || limits.catalog_bytes == 0 || limits.queue == 0 ||
         limits.server_bytes == 0 || limits.connection_state_bytes == 0 ||
         config.retention.collect_ms == 0 || config.retention.object_ms == 0 ||
         config.auth.read_token == None && config.auth.write_token == None && !oidc_configured(
-        config.auth) || list.len(config.builders) == 0 {
+        config.auth) || (list.len(config.builders) == 0 && list.len(config.trusted_testers) == 0) {
         return Error(Configuration)
     }
     if let Some(token) = config.auth.read_token {
@@ -279,30 +307,25 @@ pub fn serve(take listeners: List[Listener], take tls: std.https.Server, take db
             return Error(Configuration)
         }
     }
-    let mut builders: List[(String, Bytes)] = list.new()
     let mut ids: std.set.Set[String] = std.set.new()
-    for key in config.builders {
-        if ed25519.weak_point(key) {
-            return Error(Configuration)
-        }
-        let id = hpack.builder_id(key)
-        if !std.set.insert(mut ids, clone(id)) {
-            return Error(Configuration)
-        }
-        list.push(mut builders, (take id, clone(key)))
-    }
+    let builders = admit(config.builders, mut ids)?
+    let testers = admit(config.trusted_testers, mut ids)?
     let storage = depot.open(take db, take objects, config.retention, random, clock) ?=> Store
     let (send_requests, receive_requests): (Sender[depot.Request], Receiver[depot.Request]) =
         channel.new(limits.queue)
-    let state = State(auth: clone(config.auth), builders: take builders, output: take send_requests,
-        clock, limits: clone(limits))
+    let state = State(auth: authority.share(config.auth), builders: take builders,
+        testers: take testers, output: take send_requests, clock, limits: clone(limits))
     let mut http: std.http.Config = clone(config.http)
     http.refuse_max = 0
     http.body_max = order.max(limits.pack_bytes, limits.catalog_bytes)
     let job = Server(ingress: TlsListeners(take listeners, std.https.terminator(take tls)), clock,
         tasks, err, http: take http, routes: make_routes()?, state: take state,
         connection_state_bytes: limits.connection_state_bytes, stop: take stop)
+    let refresh = authority.start_refresh(config.auth, tasks, clock, err)
     let child = task.spawn(tasks, bytes limits.server_bytes, take job, serve_http)
     depot.run(take storage, take receive_requests, err)
+    if let Some(take worker) = take refresh {
+        let _ = std.task.cancel_join(take worker)
+    }
     task.join(take child) ?=> |_| Child
 }

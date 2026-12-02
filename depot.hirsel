@@ -31,7 +31,7 @@ pub type Condition: send = Absent | Match(Bytes)
 pub type Target: send = PackPath(String) | CatalogPath(String, String)
 
 pub type Query: send =
-    Read(Target, bool, std.object.Want, Option[Bytes], Option[Bytes])
+    Read(Target, bool, std.http_range.Want, Option[Bytes], Option[Bytes])
     | Upload(Target, Condition, String, hpack.Verified, Bytes)
 
 pub type Answer: send {
@@ -52,18 +52,21 @@ type Tables: shareable + send {
     packs: store.Table[String, Pack],
     catalogs: store.Table[String, Catalog],
     admitted: store.Cell[u64],
+    catalog_bytes: store.Cell[u64],
 }
 
 pub opaque type Depot {
     db: store.Db,
     tables: Tables,
-    objects: std.object.Client,
+    objects: s3.Client,
     policy: Policy,
     random: Random,
     clock: Clock,
 }
 
-type Error: send = Storage | ConditionFailed | InvalidListing | Quota
+type Error: send = Storage | Erase | ConditionFailed | InvalidListing | Quota
+
+type Reservation: send = Reserved | Duplicate | Abandoned(Pack)
 
 fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
     let packs: store.TableDecl[String, Pack] = store.declare_table(mut d, "packs",
@@ -71,11 +74,12 @@ fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
     let catalogs: store.TableDecl[String, Catalog] = store.declare_table(mut d, "catalogs",
         std.codec.key_string(), std.codec.of())?
     let admitted: store.Cell[u64] = store.declare_cell(mut d, "admitted_bytes", std.codec.of())?
+    let catalog_bytes: store.Cell[u64] = store.declare_cell(mut d, "catalog_bytes", std.codec.of())?
     Ok(Tables(packs: store.finish(mut d, take packs)?, catalogs: store.finish(mut d,
-        take catalogs)?, admitted: take admitted))
+        take catalogs)?, admitted: take admitted, catalog_bytes: take catalog_bytes))
 }
 
-pub fn open(take db: store.Db, take objects: std.object.Client, policy: Policy, random: Random,
+pub fn open(take db: store.Db, take objects: s3.Client, policy: Policy, random: Random,
     clock: Clock) -> Result[Depot, store.Error] waits {
     let mut owned = take db
     let mode: store.Mode = if store.version(store.snapshot(owned)) == 0 {
@@ -173,10 +177,20 @@ fn reference(mut tx: store.Tx, t: Tables, listing: hpack.Listing, builder: Strin
 }
 
 fn replace_catalog(mut tx: store.Tx, t: Tables, key: String, builder: String,
-    precondition: Condition, row: Catalog) -> Result[(), Error] {
+    precondition: Condition, row: Catalog, ceiling: u64) -> Result[(), Error] {
     let existing = store.fetch(tx, t.catalogs, key) ?=> |_| Storage
     if !holds(precondition, existing) {
         return Error(ConditionFailed)
+    }
+    let mut retained = byte_count(tx, t.catalog_bytes)?
+    if let Some(old) = existing {
+        let size = list.len(old.body)
+        assert(retained >= size)
+        retained -= size
+    }
+    let incoming = list.len(row.body)
+    if incoming > ceiling || retained > ceiling - incoming {
+        return Error(Quota)
     }
     if let Some(old) = existing {
         for entry in old.entries {
@@ -186,32 +200,48 @@ fn replace_catalog(mut tx: store.Tx, t: Tables, key: String, builder: String,
     for entry in row.entries {
         reference(mut tx, t, entry, builder, row.saved_ms, true)?
     }
+    store.cell_set(mut tx, t.catalog_bytes, retained + incoming) ?=> |_| Storage
     store.put(mut tx, t.catalogs, key, row) ?=> |_| Storage
     Ok(())
 }
 
-fn admitted_bytes(tx: store.Tx, t: Tables) -> Result[u64, Error] {
-    Ok(match store.cell_fetch(tx, t.admitted) ?=> |_| Storage {
+fn byte_count(tx: store.Tx, cell: store.Cell[u64]) -> Result[u64, Error] {
+    Ok(match store.cell_fetch(tx, cell) ?=> |_| Storage {
         Some(value) => value,
         None => 0u64,
     })
 }
 
-fn reserve(mut tx: store.Tx, t: Tables, key: String, incoming: Pack, ceiling: u64) -> Result[(),
-    Error] {
-    if let Some(current) = store.fetch(tx, t.packs, key) ?=> |_| Storage {
-        if current.state == Ready {
-            return Error(ConditionFailed)
+fn reserve(mut tx: store.Tx, t: Tables, key: String, incoming: Pack, ceiling: u64) -> Result[
+    Reservation, Error] {
+    if let Some(take existing) = store.fetch(tx, t.packs, key) ?=> |_| Storage {
+        let mut current = take existing
+        if current.state != Ready {
+            return Ok(Abandoned(take current))
         }
-        return Error(Storage)
+        if current.owner == incoming.owner && current.references == 0 && current.unlisted_ms <
+            incoming.unlisted_ms {
+            current.unlisted_ms = incoming.unlisted_ms
+            store.put(mut tx, t.packs, key, current) ?=> |_| Storage
+        }
+        return Ok(Duplicate)
     }
-    let total = admitted_bytes(tx, t)?
+    let total = byte_count(tx, t.admitted)?
     if incoming.size > ceiling || total > ceiling - incoming.size {
         return Error(Quota)
     }
     store.cell_set(mut tx, t.admitted, total + incoming.size) ?=> |_| Storage
     store.put(mut tx, t.packs, key, incoming) ?=> |_| Storage
-    Ok(())
+    Ok(Reserved)
+}
+
+fn reserve_pack(mut d: Depot, path: String, pending: Pack) -> Result[Reservation, Error] waits {
+    let started = store.run(mut d.db, None, (store.copy_env(d.tables), clone(path), clone(pending),
+        d.policy.max_bytes), fn(mut tx: store.Tx, input: (Tables, String, Pack, u64)) -> Result[
+        Reservation, Error] {
+        reserve(mut tx, input.0, input.1, input.2, input.3)
+    })
+    settle(mut d.db, take started)
 }
 
 fn put_pack(mut d: Depot, path: String, builder: String, verified: hpack.Verified, take body: Bytes,
@@ -224,15 +254,23 @@ fn put_pack(mut d: Depot, path: String, builder: String, verified: hpack.Verifie
     let id = hpack.digest(entropy)
     let pending = Pack(owner: clone(builder), object: "packs/\(id)", size: list.len(body),
         index: verified.index, references: 0, unlisted_ms: at_ms, state: Staging)
-    let started = store.run(mut d.db, None, (store.copy_env(d.tables), clone(path), clone(pending),
-        d.policy.max_bytes), fn(mut tx: store.Tx, input: (Tables, String, Pack, u64)) -> Result[(),
-        Error] {
-        reserve(mut tx, input.0, input.1, input.2, input.3)
-    })
-    settle(mut d.db, take started)?
-    let until = std.object.deadline_after_ms(d.objects, budget_ms)
-    let (applied, _) = std.object.store_if(mut d.objects, pending.object, Absent, take body, until)
+    let first = reserve_pack(mut d, path, pending)?
+    let reservation = match take first {
+        Abandoned(take row) => {
+            reclaim(mut d, path, row)?
+            reserve_pack(mut d, path, pending)?
+        },
+        other => take other,
+    }
+    match take reservation {
+        Reserved => (),
+        Duplicate => return Error(ConditionFailed),
+        Abandoned(_) => return Error(Storage),
+    }
+    let until = s3.deadline_after_ms(d.objects, budget_ms)
+    let (applied, _) = s3.store_if(mut d.objects, pending.object, Absent, take body, until)
     if let Ok(Applied(_)) = applied {} else {
+        reclaim(mut d, path, pending)?
         return Error(Storage)
     }
     let mut ready = take pending
@@ -250,7 +288,7 @@ pub fn empty(status: u16) -> Answer {
     Answer(status, size: 0, range: None, tag: None, body: list.new())
 }
 
-fn read_answer(size: u64, digest: String, head: bool, want: std.object.Want, unchanged: Option[
+fn read_answer(size: u64, digest: String, head: bool, want: std.http_range.Want, unchanged: Option[
     Bytes], if_range: Option[Bytes]) -> Answer {
     let tag = tagged(digest)
     if let Some(value) = unchanged {
@@ -262,7 +300,7 @@ fn read_answer(size: u64, digest: String, head: bool, want: std.object.Want, unc
         tag)))) {
         return Answer(status: 200, size, range: None, tag: Some(take tag), body: list.new())
     }
-    let span = std.object.range_span(want, size)
+    let span = std.http_range.range_span(want, size)
     Answer(status: if span == None {
         416u16
     } else {
@@ -277,8 +315,8 @@ fn span_or_full(range: Option[(u64, u64)], size: u64) -> (u64, u64) noalloc {
     }
 }
 
-fn read(mut d: Depot, target: Target, head: bool, want: std.object.Want, unchanged: Option[Bytes],
-    if_range: Option[Bytes], budget_ms: u64) -> Result[Answer, Error] waits {
+fn read(mut d: Depot, target: Target, head: bool, want: std.http_range.Want, unchanged: Option[
+    Bytes], if_range: Option[Bytes], budget_ms: u64) -> Result[Answer, Error] waits {
     let reader = store.reader(d.db, 0) ?=> |_| Storage
     let snap = store.snapshot(d.db)
     match target {
@@ -296,11 +334,11 @@ fn read(mut d: Depot, target: Target, head: bool, want: std.object.Want, unchang
             let (lo, end) = span_or_full(answer.range, pack.size)
             let mut body: Bytes = list.new()
             list.try_reserve(mut body, end - lo) ?=> |_| Storage
-            let until = std.object.deadline_after_ms(d.objects, budget_ms)
+            let until = s3.deadline_after_ms(d.objects, budget_ms)
             let (fetched, take data) = if answer.range == None {
-                std.object.fetch(mut d.objects, pack.object, take body, until)
+                s3.fetch(mut d.objects, pack.object, take body, until)
             } else {
-                std.object.fetch_range(mut d.objects, pack.object, lo, end, take body, until)
+                s3.fetch_range(mut d.objects, pack.object, lo, end, take body, until)
             }
             let _ = fetched ?=> |_| Storage
             if list.len(data) != end - lo {
@@ -340,9 +378,10 @@ fn execute(mut d: Depot, take query: Query, budget_ms: u64) -> Result[Answer, Er
                 entries: take listings)
             let key = catalog_key(builder, scope)
             let change = store.run(mut d.db, None, (store.copy_env(d.tables), take key,
-                take builder, take condition, take row), fn(mut tx: store.Tx, input: (Tables,
-                String, String, Condition, Catalog)) -> Result[(), Error] {
-                replace_catalog(mut tx, input.0, input.1, input.2, input.3, input.4)
+                take builder, take condition, take row, d.policy.catalog_budget), fn(
+                mut tx: store.Tx, input: (Tables, String, String, Condition, Catalog, u64)) ->
+                Result[(), Error] {
+                replace_catalog(mut tx, input.0, input.1, input.2, input.3, input.4, input.5)
             })
             settle(mut d.db, take change)?
             Ok(Answer(status: 201, size: 0, range: None, tag: Some(take tag), body: list.new()))
@@ -372,6 +411,10 @@ fn expire(mut d: Depot, key: String, now: u64) -> Result[(), Error] waits {
         for entry in row.entries {
             reference(mut tx, input.0, entry, input.2, input.3, false)?
         }
+        let total = byte_count(tx, input.0 .catalog_bytes)?
+        let size = list.len(row.body)
+        assert(total >= size)
+        store.cell_set(mut tx, input.0 .catalog_bytes, total - size) ?=> |_| Storage
         let _ = store.delete(mut tx, input.0 .catalogs, input.1) ?=> |_| Storage
         Ok(())
     })
@@ -389,15 +432,15 @@ fn reclaim(mut d: Depot, key: String, row: Pack) -> Result[(), Error] waits {
         })
         settle(mut d.db, take mark)?
     }
-    let until = std.object.deadline_after_ms(d.objects, d.policy.object_ms)
-    match std.object.erase(mut d.objects, row.object, until) {
+    let until = s3.deadline_after_ms(d.objects, d.policy.object_ms)
+    match s3.erase(mut d.objects, row.object, until) {
         Ok(()) => (),
         Error(NotFound) => (),
-        _ => return Error(Storage),
+        _ => return Error(Erase),
     }
     let removed = store.run(mut d.db, None, (store.copy_env(d.tables), clone(key), row.size), fn(
         mut tx: store.Tx, input: (Tables, String, u64)) -> Result[(), Error] {
-        let total = admitted_bytes(tx, input.0)?
+        let total = byte_count(tx, input.0 .admitted)?
         assert(total >= input.2)
         store.cell_set(mut tx, input.0 .admitted, total - input.2) ?=> |_| Storage
         let _ = store.delete(mut tx, input.0 .packs, input.1) ?=> |_| Storage
@@ -438,13 +481,24 @@ fn collect(mut d: Depot, now: u64) -> Result[(), Error] waits {
     }
     let fresh = store.snapshot(d.db)
     let mut packs = store.scan(reader, fresh, d.tables.packs, Unbounded, Unbounded) ?=> |_| Storage
+    let mut erase_failed = false
     while let Some((take key, take row)) = store.next(reader, mut packs) ?=> |_| Storage {
         if row.state == Retired || (row.references == 0 && age(now, row.unlisted_ms) >=
             d.policy.orphan_grace_ms) {
-            reclaim(mut d, key, row)?
+            match reclaim(mut d, key, row) {
+                Ok(()) => (),
+                Error(Erase) => {
+                    erase_failed = true
+                },
+                Error(e) => return Error(e),
+            }
         }
     }
-    Ok(())
+    if erase_failed {
+        Error(Erase)
+    } else {
+        Ok(())
+    }
 }
 
 pub fn run(take depot: Depot, take requests: Receiver[Request], err: Stderr) waits {
@@ -471,6 +525,7 @@ pub fn run(take depot: Depot, take requests: Receiver[Request], err: Stderr) wai
                         Error(InvalidListing) => empty(422),
                         Error(Quota) => empty(507),
                         Error(Storage) => empty(503),
+                        Error(Erase) => empty(503),
                     }
                 }
                 let _ = channel.send(result, take answer)

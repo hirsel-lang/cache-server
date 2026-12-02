@@ -6,18 +6,102 @@ pub type Workload: shareable + send {
     write_ref: String
 }
 
-pub type Oidc: shareable + send {
+pub type KeyFile: shareable + send {
+    directory: Dir,
+    path: String,
+    max_bytes: u64,
+    refresh_ms: u64
+}
+
+type KeySet: shareable + send {
+    public_keys: Option[std.jwt.PublicKeys]
+}
+
+pub opaque type Oidc: send {
     issuer: String,
     audience: String,
-    algorithm: std.jwt.Alg,
-    keys: std.jwt.PublicKeys,
+    source: KeyFile,
+    keys: Latest[KeySet],
     workload: Workload
 }
 
-pub type Policy: shareable + send {
+pub type Policy: send {
     read_token: Option[Inline[u8, 32]],
     write_token: Option[Inline[u8, 32]],
     oidc: Option[Oidc]
+}
+
+fn load_keys(source: KeyFile) -> Option[std.jwt.PublicKeys] waits {
+    let mut jwks = string.new()
+    let Ok(()) = std.file.read_string_bounded(source.directory, mut jwks, source.path,
+        source.max_bytes) else {
+        return None
+    }
+    let Ok(take keys) = std.jwt.jwks_public(jwks) else {
+        return None
+    }
+    if std.jwt.public_len(keys) == 0 {
+        return None
+    }
+    Some(take keys)
+}
+
+pub fn open_oidc(take issuer: String, take audience: String, take source: KeyFile,
+    take workload: Workload) -> Option[Oidc] waits {
+    if !std.string.starts_with(issuer, "https://") || audience == "" || workload.repository_id ==
+        "" || workload.workflow == "" || workload.write_ref == "" || source.max_bytes == 0 ||
+        source.refresh_ms == 0 {
+        return None
+    }
+    let Some(take keys) = load_keys(source) else {
+        return None
+    }
+    Some(Oidc(issuer: take issuer, audience: take audience, source: take source, keys: latest.new(
+        arc.new(KeySet(public_keys: Some(take keys)))), workload: take workload))
+}
+
+fn share_oidc(o: Oidc) -> Oidc {
+    Oidc(issuer: clone(o.issuer), audience: clone(o.audience), source: clone(o.source),
+        keys: latest.handle(o.keys), workload: clone(o.workload))
+}
+
+pub fn share(p: Policy) -> Policy {
+    let oidc = match view p.oidc {
+        Some(o) => Some(share_oidc(o)),
+        None => None,
+    }
+    Policy(read_token: p.read_token, write_token: p.write_token, oidc: take oidc)
+}
+
+type Refresh: send {
+    clock: Clock,
+    source: KeyFile,
+    keys: Latest[KeySet],
+    next: u64,
+    err: Stderr
+}
+
+fn refresh(take job: Refresh) waits {
+    let Refresh(clock, source: take source, keys: take keys, next, err) = take job
+    let mut due = next
+    loop {
+        host.sleep_until(clock, due)
+        let loaded = load_keys(source)
+        if let None = loaded {
+            let _ = stderr.write(err, "cache-server: JWKS refresh failed\n")
+        }
+        latest.publish(keys, arc.new(KeySet(public_keys: take loaded)))
+        due = std.clock.deadline_after_ms(host.mono_ns(clock), source.refresh_ms)
+    }
+}
+
+pub fn start_refresh(policy: Policy, tasks: Tasks, clock: Clock, err: Stderr) -> Option[Task[()]] {
+    let Some(o) = view policy.oidc else {
+        return None
+    }
+    let next = std.clock.deadline_after_ms(host.mono_ns(clock), o.source.refresh_ms)
+    Some(task.spawn(tasks, bytes 2097152, Refresh(clock, source: clone(o.source),
+        keys: latest.handle(o.keys), next, err), refresh))
 }
 
 // These tags are computed from operator-provided Secret grants at startup.
@@ -51,20 +135,25 @@ fn claim(doc: std.json.Json, path: String) -> Option[String] {
 }
 
 fn oidc_access(policy: Oidc, raw: Bytes, r: Region, now: u64) -> Option[Access] {
-    if policy.issuer == "" || policy.audience == "" || policy.workload.repository_id == "" ||
-        policy.workload.workflow == "" || policy.workload.write_ref == "" {
-        return None
-    }
-    if policy.algorithm != Rs256 && policy.algorithm != Es256 && policy.algorithm != EdDsa {
+    let keys = latest.read(policy.keys)
+    let Some(public) = view keys.public_keys else {
         return None
     }
     let Some(compact) = string.view_utf8(raw) else {
         return None
     }
-    let rules = std.jwt.Rules(allow: std.jwt.allow(policy.algorithm), now_secs: now / 1000,
-        leeway_secs: 0, iss: Some(clone(policy.issuer)), aud: Some(clone(policy.audience)),
-        require_exp: true)
-    let Ok(jwt) = std.jwt.verify_jwt_public(compact, rules, policy.keys) else {
+    let algorithms = std.jwt.Allow(first: Rs256, rest: [Es256, EdDsa])
+    let now_secs = now / 1000
+    let rules = std.jwt.Rules(allow: take algorithms, now_secs, leeway_secs: 15, iss: Some(clone(
+        policy.issuer)), aud: Some(clone(policy.audience)), require_exp: true)
+    let Ok(jwt) = std.jwt.verify_jwt_public(compact, rules, public) else {
+        return None
+    }
+    // Only nbf and iat receive leeway.
+    let Some(exp) = jwt.claims.exp else {
+        return None
+    }
+    if exp <= now_secs {
         return None
     }
     let Ok(doc) = std.json.parse(r, jwt.claims.json) else {

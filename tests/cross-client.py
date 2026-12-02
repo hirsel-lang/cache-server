@@ -49,7 +49,12 @@ def launch(scratch):
             ("laws.hirsel", "laws"), ("cross-server.hirsel", "laws")],
         program: Some(Program(module: Some("laws"), function: Some("cross_server"))),
         dependencies: [("std", Toolchain(package: "std", major: 1, authority: [])),
-            ("store", Toolchain(package: "store", major: 1, authority: []))],
+            ("store", Toolchain(package: "store", major: 1, authority: [])),
+        ("s3", Published(package: "hirsel.ai/s3", major: 1,
+            root: "sha256:4d56ab6b0314f041cb9911078f6f592d4abc9fe9dbfa0286ce38fd9a95d44e40",
+            locator: Git(url: "https://github.com/hirsel-lang/s3",
+                rev: "29683731bcc925a28f55e36542bc3dbcfaf2645a", reference: None, dir: None),
+            authority: [Net, Clock, Random, Tasks, Secret, Cred])),],
         build: Some(Build(root_limit: Some(1073741824))),
     )
     '''

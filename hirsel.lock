@@ -5,7 +5,7 @@ version = 2
 id = "github.com/hirsel-lang/cache_server@1"
 version = "1.0.0"
 source = "member:."
-edges = ["runner@1", "std@1", "store@1"]
+edges = ["hirsel.ai/s3@1", "runner@1", "std@1", "store@1"]
 
 [[package]]
 id = "hirsel.ai/h2@4"
@@ -15,9 +15,16 @@ source = "via:runner@1"
 edges = ["std@1"]
 
 [[package]]
+id = "hirsel.ai/s3@1"
+version = "1.0.0"
+root = "sha256:4d56ab6b0314f041cb9911078f6f592d4abc9fe9dbfa0286ce38fd9a95d44e40"
+source = "git:https://github.com/hirsel-lang/s3#29683731bcc925a28f55e36542bc3dbcfaf2645a"
+edges = ["std@1"]
+
+[[package]]
 id = "runner@1"
 source = "toolchain"
-edges = ["hirsel.ai/h2@4", "std@1", "store@1"]
+edges = ["hirsel.ai/h2@4", "hirsel.ai/s3@1", "std@1", "store@1"]
 
 [[package]]
 id = "std@1"
@@ -27,4 +34,4 @@ edges = []
 [[package]]
 id = "store@1"
 source = "toolchain"
-edges = ["std@1"]
+edges = ["hirsel.ai/s3@1", "std@1"]

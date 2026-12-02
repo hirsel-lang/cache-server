@@ -12,6 +12,11 @@ pkg_v1.Package(
             Net(Connect(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535)),
             Net(Tls("cache.test 0-65535 Roots=sha256:53906a94010232965ca60d2a9d442f91dd1e70eab302bc5099f527e0db425d85"))], runs: [])),
     dependencies: [
+        ("s3", Published(package: "hirsel.ai/s3", major: 1,
+            root: "sha256:4d56ab6b0314f041cb9911078f6f592d4abc9fe9dbfa0286ce38fd9a95d44e40",
+            locator: Git(url: "https://github.com/hirsel-lang/s3",
+                rev: "29683731bcc925a28f55e36542bc3dbcfaf2645a", reference: None, dir: None),
+            authority: [Net, Clock, Random, Tasks, Secret, Cred])),
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("runner", Toolchain(package: "runner", major: 1, authority: [])),
         ("store", Toolchain(package: "store", major: 1, authority: [])),

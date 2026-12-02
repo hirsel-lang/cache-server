@@ -1,9 +1,9 @@
 # Hirsel cache server
 
-An HTTPS depot for signed Hirsel compiler artifacts. The server verifies each
+An HTTPS depot for signed Hirsel compiler artifacts and test verdicts. The server verifies each
 upload independently, including its Ed25519 seal, section and row bounds,
 and stored payload hashes. A catalog can reference only admitted packs from
-its own builder, with the size and index offset recorded during admission.
+its own signing key, with the size and index offset recorded during admission.
 
 | Resource | Read | Write |
 | --- | --- | --- |
@@ -41,21 +41,33 @@ contains the PEM chain with the leaf first. The object client takes
 for the objects@1 Store writer. Set `adopt_store` only when this server is
 authorized to take over the writer's existing claim.
 
-Set `builders` to the allowed Ed25519 public keys as hexadecimal strings.
+Set `builders` and `trusted_testers` to disjoint lists of Ed25519 public keys
+encoded as hexadecimal strings. Either list may be empty. Builders own
+artifact catalogs and trusted testers own test verdict catalogs. Clients use
+the domain `hirsel.depot-verdict-scope.v1` for verdict catalogs. The Depot
+checks the signing key against the key ID in the catalog path and requires
+every pack reference to have that owner. The compiler decodes logical
+`Kind::TestVerdict` records and verifies their evidence and provenance.
+
 Enable the static token grants with `static_read` and `static_write`. For
 GitHub Actions OIDC, set `oidc` with `issuer`, `audience`, `jwks`,
-`repository_id`, `workflow` and `write_ref`. The JWKS file is a pinned,
-operator-provided snapshot. The workflow is the complete workflow path
+`jwks_refresh_ms`, `repository_id`, `workflow` and `write_ref`. Set `jwks`
+to a file under the granted directory. Install each new JWKS by atomically
+replacing the file. The Depot rereads it at the configured interval and
+refuses OIDC tokens if the refreshed file is unavailable or invalid. It
+accepts RS256, ES256 and EdDSA with the corresponding JWK, and allows up to
+15 seconds of forward skew on `nbf` and `iat`. The workflow is the complete workflow path
 without its `@ref` suffix. A matching pull-request workflow has read
 authority. Only a matching push on the configured ref has write authority.
 Set `oidc` to null to disable it.
 
 Set the admission limits `config_bytes`, `pack_bytes`, `catalog_bytes`,
 `ledger_bytes`, `handler_bytes`, `connections`, `queue`, `connection_state_bytes` and `server_bytes`
-for the deployment. Set `catalog_ttl_ms`, `catalog_budget`,
-Set `drain_ms` for the HTTP shutdown window.
+for the deployment. The Depot returns 507 if a catalog write would exceed
+the total `catalog_budget` in bytes. Set `catalog_ttl_ms`,
 `orphan_grace_ms` and `collect_ms` for retention. Collection expires old
-catalogs and reclaims unreferenced objects after the grace period.
+catalogs and reclaims unreferenced objects after the grace period. Set
+`drain_ms` for the HTTP shutdown window.
 
 ## Verification
 
