@@ -47,8 +47,8 @@ fn field(head: std.http_client.ResponseHead, field_name: Bytes) -> Option[Bytes]
     None
 }
 
-fn call(site: Site, method: String, path: String, token: Bytes, extra: List[(String, Bytes)],
-    body: Bytes) -> Reply waits {
+fn call_announcing(site: Site, method: String, path: String, token: Bytes, extra: List[(String,
+    Bytes)], body: Bytes, notice: Option[Sender[()]]) -> Reply waits {
     let due = std.clock.deadline_after_ms(host.mono_ns(site.clock), 10000)
     let mut connection = result.unwrap(std.http_client.open_tls(site.net, site.address,
         "cache.test", "cache.test", Roots(clone(site.roots)), site.clock, due))
@@ -65,9 +65,22 @@ fn call(site: Site, method: String, path: String, token: Bytes, extra: List[(Str
     }
     let request = std.http_client.Request(method: clone(method), target: clone(path),
         headers: take headers, body: Fixed(list.len(body)))
-    result.unwrap(std.http_client.start(mut connection, request, due))
+    if let Some(_) = notice {
+        if method == "PUT" {
+            result.unwrap(std.http_client.start_continue(mut connection, request, due))
+            assert(result.unwrap(std.http_client.await_continue(mut connection, 1000000000)) ==
+                Continued)
+        } else {
+            result.unwrap(std.http_client.start(mut connection, request, due))
+        }
+    } else {
+        result.unwrap(std.http_client.start(mut connection, request, due))
+    }
     if list.len(body) != 0 {
         result.unwrap(std.http_client.write(mut connection, body))
+    }
+    if let Some(sent) = notice {
+        result.unwrap(channel.send(sent, ()))
     }
     result.unwrap(std.http_client.finish_request(mut connection, 65536))
     let (status, take etag, take length, take range) = {
@@ -78,6 +91,11 @@ fn call(site: Site, method: String, path: String, token: Bytes, extra: List[(Str
     let mut output: Bytes = list.with_capacity(65536)
     while result.unwrap(std.http_client.read(mut connection, mut output)) != 0 {}
     Reply(status, body: take output, etag: take etag, length: take length, range: take range)
+}
+
+fn call(site: Site, method: String, path: String, token: Bytes, extra: List[(String, Bytes)],
+    body: Bytes) -> Reply waits {
+    call_announcing(site, method, path, token, extra, body, None)
 }
 
 fn create(site: Site, path: String, token: Bytes, body: Bytes) -> Reply waits {
@@ -127,7 +145,7 @@ fn client(job: Job, prefix: String) -> s3.Client waits {
 
 fn serve(take job: Job) -> Result[(), place.Error] waits {
     let ledger = client(job, "ledger")
-    let objects = client(job, "objects")
+    let objects: List[s3.Client] =[client(job, "objects"), client(job, "objects")]
     let Job(listeners: take listeners, tls: take tls, bucket: _, bucket_time, settings, random,
         tasks, stop: take stop) = take job
     let lanes = s3.LaneConfig(requested_lanes: 1, lane_bytes: 1048576)
@@ -156,8 +174,8 @@ fn serve(take job: Job) -> Result[(), place.Error] waits {
         write_token: Some(result.unwrap(authority.token_tag(writer))), oidc: take oidc)
     let config = place.Config(auth: take policy, builders: [binary(PUBLIC_KEY)],
         trusted_testers: clone(settings.testers), http: take http, limits: place.Limits(
-        pack_bytes: 65536, catalog_bytes: 32768, queue: 4, server_bytes: 134217728,
-        connection_state_bytes: 1048576), retention: settings.retention)
+        pack_bytes: 65536, catalog_bytes: 32768, queue: 8, upload_bytes: 524288,
+        server_bytes: 134217728, connection_state_bytes: 1048576), retention: settings.retention)
     let (silent, _) = provide.stderr(bytes 0, None)
     place.serve(take listeners, take tls, take opened, take objects, take config, settings.clock,
         provide.random(PACK_RANDOM_SEED), tasks, silent, take stop)
@@ -238,12 +256,12 @@ fn round_trip(site: Site) waits {
     assert(first.status == 201)
     assert(create(site, path, writer_token(), binary(PACK)).status == 412)
     let full = get(site, path, reader_token())
-    assert(full.status == 200 && full.body == binary(PACK))
+    assert(full.status == 200 && full.body == binary(PACK) && full.length == Some(b"332"))
     let head = call(site, "HEAD", path, reader_token(),[("range", b"bytes=24-28")], b"")
     assert(head.status == 200 && head.body == b"" && head.etag == full.etag)
     assert(head.length == Some(b"332"))
     let part = call(site, "GET", path, reader_token(),[("range", b"bytes=24-28")], b"")
-    assert(part.status == 206 && part.body == b"depot")
+    assert(part.status == 206 && part.body == b"depot" && part.length == Some(b"5"))
     assert(part.range == Some(b"bytes 24-28/332"))
     let suffix = call(site, "GET", path, reader_token(),[("range", b"bytes=-8")], b"")
     assert(suffix.status == 206 && suffix.body == b"HPACKEND")
@@ -644,4 +662,153 @@ fn rejects_role_key_reuse(net: Net, clock: Clock, random: Random, tasks: Tasks) 
         Error(Configuration) => Ok(()),
         _ => Error("the Depot started with the same key in both roles"),
     }
+}
+
+type ConcurrentCall: send {
+    site: Site,
+    method: String,
+    path: String,
+    body: Bytes,
+    started: Sender[()],
+}
+
+fn concurrent_call(take job: ConcurrentCall) -> Reply waits {
+    let ConcurrentCall(site, method: take method, path: take path, body: take body,
+        started: take started) = take job
+    let token = if method == "PUT" {
+        writer_token()
+    } else {
+        reader_token()
+    }
+    let headers: List[(String, Bytes)] = if method == "PUT" {
+        [("if-none-match", b"*")]
+    } else {
+        list.new()
+    }
+    call_announcing(site, method, path, token, headers, body, Some(take started))
+}
+
+fn begin(tasks: Tasks, site: Site, method: String, path: String, body: Bytes) -> Task[Reply] waits {
+    let (to, from): (Sender[()], Receiver[()]) = channel.new(1)
+    let child = task.spawn(tasks, bytes 1048576, ConcurrentCall(site: clone(site), method: clone(
+        method), path: clone(path), body: clone(body), started: take to), concurrent_call)
+    result.unwrap(channel.receive(from))
+    take child
+}
+
+fn hold(mut bucket: s3.bucket.Spec, method: String, stalled: u64, release: u64) {
+    list.push(mut bucket.holds, s3.sim.Hold(method: clone(method), key: object_key(stalled),
+        from: 1, count: 1, until: Applied("PUT", object_key(release), 1), then: Apply))
+}
+
+fn applied_before(report: s3.sim.Report, earlier: String, method: String, later: String) {
+    let mut applied = false
+    for request in report.requests {
+        if request.key == earlier && request.method == "PUT" && request.applied {
+            applied = true
+        }
+        if request.key == later && request.method == method && request.status >= 200 &&
+            request.status < 300 {
+            assert(applied)
+            return
+        }
+    }
+    fail("held S3 request did not complete successfully")
+}
+
+@test
+fn stalled_upload_allows_independent_requests(net: Net, real: Clock, random: Random,
+    tasks: Tasks) -> Result[(), String] waits {
+    let mut bucket = s3.bucket.spec(123)
+    hold(mut bucket, "PUT", 2, 3)
+    let mut settings = site_defaults(real)
+    settings.retention.orphan_grace_ms = 60000
+    let harness = start_site_with(net, real, random, tasks, take bucket, take settings)
+    let site: Site = clone(harness.site)
+    let path = pack_path(PACK_NAME)
+    let orphan = pack_path(ORPHAN_NAME)
+    assert(create(site, path, writer_token(), binary(PACK)).status == 201)
+    let pending = begin(tasks, site, "PUT", orphan, binary(ORPHAN))
+    result.unwrap(s3.sim.requested(harness.bucket.endpoint, "PUT", object_key(2), 1))
+    assert(create(site, catalog_path(), writer_token(), binary(CATALOG)).status == 201)
+    assert(get(site, catalog_path(), reader_token()).body == binary(CATALOG))
+    assert(call(site, "HEAD", path, reader_token(),[], b"").status == 200)
+    assert(get(site, path, reader_token()).body == binary(PACK))
+    assert(create(site, pack_path(THIRD_PACK_NAME), writer_token(), binary(THIRD_PACK)).status ==
+        201)
+    assert(result.unwrap(task.join(take pending)).status == 201)
+    assert(get(site, orphan, reader_token()).body == binary(ORPHAN))
+    let report = finish_site(take harness)
+    applied_before(report, object_key(3), "PUT", object_key(2))
+    Ok(())
+}
+
+@test
+fn stalled_download_holds_pack_during_collection(net: Net, real: Clock, random: Random,
+    tasks: Tasks) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 1700000000000)
+    let mut clock_hand = take hand
+    let mut bucket = s3.bucket.spec(123)
+    hold(mut bucket, "GET", 1, 3)
+    let harness = start_site_with(net, real, random, tasks, take bucket, site_defaults(time))
+    let site: Site = clone(harness.site)
+    let path = pack_path(PACK_NAME)
+    let orphan = pack_path(ORPHAN_NAME)
+    assert(create(site, path, writer_token(), binary(PACK)).status == 201)
+    assert(create(site, orphan, writer_token(), binary(ORPHAN)).status == 201)
+    let pending = begin(tasks, site, "GET", path, b"")
+    result.unwrap(s3.sim.requested(harness.bucket.endpoint, "GET", object_key(1), 1))
+    assert(get(site, orphan, reader_token()).body == binary(ORPHAN))
+    assert(call(site, "HEAD", path, reader_token(),[], b"").status == 200)
+    clock.set_wall(mut clock_hand, 1700000000450)
+    clock.advance_to(mut clock_hand, 450000000)
+    until_absent(site, orphan)
+    assert(call(site, "HEAD", path, reader_token(),[], b"").status == 200)
+    assert(create(site, pack_path(THIRD_PACK_NAME), writer_token(), binary(THIRD_PACK)).status ==
+        201)
+    let fetched = result.unwrap(task.join(take pending))
+    assert(fetched.status == 200 && fetched.body == binary(PACK))
+    clock.advance_to(mut clock_hand, 550000000)
+    until_absent(site, path)
+    let report = finish_site(take harness)
+    applied_before(report, object_key(3), "GET", object_key(1))
+    Ok(())
+}
+
+@test
+fn identical_uploads_share_one_reservation(net: Net, real: Clock, random: Random, tasks: Tasks) ->
+    Result[(), String] waits {
+    let mut bucket = s3.bucket.spec(123)
+    hold(mut bucket, "PUT", 1, 2)
+    let mut settings = site_defaults(real)
+    settings.retention.max_bytes = PACK_SIZE + list.len(binary(ORPHAN))
+    settings.retention.orphan_grace_ms = 60000
+    let harness = start_site_with(net, real, random, tasks, take bucket, take settings)
+    let site: Site = clone(harness.site)
+    let path = pack_path(PACK_NAME)
+    let first = begin(tasks, site, "PUT", path, binary(PACK))
+    result.unwrap(s3.sim.requested(harness.bucket.endpoint, "PUT", object_key(1), 1))
+    let second = begin(tasks, site, "PUT", path, binary(PACK))
+    let third = begin(tasks, site, "PUT", path, binary(PACK))
+    assert(create(site, pack_path(ORPHAN_NAME), writer_token(), binary(ORPHAN)).status == 201)
+    let a = result.unwrap(task.join(take first)).status
+    let b = result.unwrap(task.join(take second)).status
+    let c = result.unwrap(task.join(take third)).status
+    assert((a == 201 && b == 412 && c == 412) || (a == 412 && b == 201 && c == 412) || (a == 412 &&
+        b == 412 && c == 201))
+    assert(create(site, catalog_path(), writer_token(), binary(CATALOG)).status == 201)
+    assert(get(site, path, reader_token()).body == binary(PACK))
+    let report = finish_site(take harness)
+    let mut stored = 0u64
+    for request in report.requests {
+        if std.string.starts_with(request.key, "objects/packs/") && request.method == "PUT" &&
+            request.applied {
+            assert(request.key == object_key(1) || request.key == object_key(2))
+            stored += 1
+        }
+    }
+    assert(stored == 2)
+    assert(option.unwrap(map.get(report.objects, object_key(1))).data == binary(PACK))
+    assert(option.unwrap(map.get(report.objects, object_key(2))).data == binary(ORPHAN))
+    Ok(())
 }

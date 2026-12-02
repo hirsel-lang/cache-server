@@ -39,6 +39,7 @@ type Settings: codec {
     handler_bytes: u64,
     connections: u64,
     queue: u64,
+    upload_bytes: u64,
     server_bytes: u64,
     drain_ms: u64,
     connection_state_bytes: u64,
@@ -143,7 +144,7 @@ fn policy(cfg: Settings, directory: Dir, read: Secret, write: Secret) -> Result[
     Ok(place.Config(auth: authority.Policy(read_token: reader, write_token: writer,
         oidc: take oidc), builders: take builders, trusted_testers: take testers, http: take http,
         limits: place.Limits(pack_bytes: cfg.pack_bytes, catalog_bytes: cfg.catalog_bytes,
-        queue: cfg.queue, server_bytes: cfg.server_bytes,
+        queue: cfg.queue, upload_bytes: cfg.upload_bytes, server_bytes: cfg.server_bytes,
         connection_state_bytes: cfg.connection_state_bytes), retention: depot.Policy(
         max_bytes: cfg.ledger_bytes, catalog_budget: cfg.catalog_budget,
         catalog_ttl_ms: cfg.catalog_ttl_ms, orphan_grace_ms: cfg.orphan_grace_ms,
@@ -151,11 +152,11 @@ fn policy(cfg: Settings, directory: Dir, read: Secret, write: Secret) -> Result[
 }
 
 fn open_client(cfg: Settings, net: Net, tasks: Tasks, clock: Clock, random: Random, key: Secret,
-    prefix: String) -> Result[s3.Client, Exit] waits {
+    prefix: String, lane_count: u64) -> Result[s3.Client, Exit] waits {
     let bucket = s3.Bucket(endpoint: clone(cfg.bucket_endpoint), aws_region: clone(
         cfg.bucket_region), bucket: clone(cfg.bucket_name),
         prefix: "\(cfg.bucket_prefix)/\(prefix)/", style: Path)
-    let lanes = s3.LaneConfig(requested_lanes: cfg.lanes, lane_bytes: cfg.lane_bytes)
+    let lanes = s3.LaneConfig(requested_lanes: lane_count, lane_bytes: cfg.lane_bytes)
     let credentials = std.cred.from_secret(clone(cfg.access_key_id), secret.share(key), "")
     let due = std.clock.deadline_after_ms(host.mono_ns(clock), cfg.object_ms)
     Ok(s3.start(net, tasks, take bucket, take credentials, None, System, clock, random, lanes,
@@ -193,7 +194,7 @@ fn serve(cfg: Settings, directory: Dir, net: Net, clock: Clock, random: Random, 
     err: Stderr, tls_key: Secret, object_key: Secret, read_token: Secret, write_token: Secret,
     take signal: Receiver[()]) -> Result[(), Exit] waits {
     let invalid = Exit(status: 64)
-    if cfg.connections == 0 || cfg.bucket_prefix == "" || cfg.object_ms == 0 || cfg.lanes == 0 ||
+    if cfg.connections == 0 || cfg.bucket_prefix == "" || cfg.object_ms == 0 || cfg.lanes < 2 ||
         cfg.lane_bytes == 0 || cfg.config_bytes == 0 || cfg.store_share == 0 ||
         !std.string.starts_with(cfg.bucket_endpoint, "https://") {
         return Error(invalid)
@@ -201,8 +202,12 @@ fn serve(cfg: Settings, directory: Dir, net: Net, clock: Clock, random: Random, 
     let address = std.net.parse_addr(cfg.listen) ?=> |_| invalid
     let server = identity(cfg, directory, tls_key)?
     let settings = policy(cfg, directory, read_token, write_token)?
-    let metadata = open_client(cfg, net, tasks, clock, random, object_key, "ledger")?
-    let packs = open_client(cfg, net, tasks, clock, random, object_key, "artifacts")?
+    let metadata = open_client(cfg, net, tasks, clock, random, object_key, "ledger", cfg.lanes)?
+    let mut packs: List[s3.Client] = list.with_capacity(cfg.lanes)
+    for _i in 0u64 .. cfg.lanes {
+        let client = open_client(cfg, net, tasks, clock, random, object_key, "artifacts", 1)?
+        list.push(mut packs, take client)
+    }
     let lanes = s3.LaneConfig(requested_lanes: cfg.lanes, lane_bytes: cfg.lane_bytes)
     let mut opening = store.writer_opening(Bucket(lanes), cfg.store_share, store.default_settings())
     if cfg.adopt_store {

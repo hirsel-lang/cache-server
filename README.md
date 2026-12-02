@@ -62,9 +62,14 @@ authority. Only a matching push on the configured ref has write authority.
 Set `oidc` to null to disable it.
 
 Set the admission limits `config_bytes`, `pack_bytes`, `catalog_bytes`,
-`ledger_bytes`, `handler_bytes`, `connections`, `queue`, `connection_state_bytes` and `server_bytes`
-for the deployment. The Depot returns 507 if a catalog write would exceed
-the total `catalog_budget` in bytes. Set `catalog_ttl_ms`,
+`ledger_bytes`, `handler_bytes`, `connections`, `queue`, `upload_bytes`,
+`connection_state_bytes` and `server_bytes` for the deployment. `lanes` caps
+concurrent pack transfers and deletions and must be at least two. The Depot
+streams pack reads in chunks of up to 8 KiB and closes the HTTP connection
+after the body. It admits one upload per
+`max(pack_bytes, catalog_bytes)` bytes of `upload_bytes` before reading the
+request body. A full admission or transfer queue returns 503. A catalog
+write that would exceed `catalog_budget` returns 507. Set `catalog_ttl_ms`,
 `orphan_grace_ms` and `collect_ms` for retention. Collection expires old
 catalogs and reclaims unreferenced objects after the grace period. Set
 `drain_ms` for the HTTP shutdown window.

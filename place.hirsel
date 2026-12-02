@@ -2,6 +2,7 @@ pub type Limits: shareable + send {
     pack_bytes: u64,
     catalog_bytes: u64,
     queue: u64,
+    upload_bytes: u64,
     server_bytes: u64,
     connection_state_bytes: u64,
 }
@@ -19,7 +20,7 @@ type State: send {
     auth: authority.Policy,
     builders: List[(String, Bytes)],
     testers: List[(String, Bytes)],
-    output: Sender[depot.Request],
+    output: Sender[depot.Message],
     clock: Clock,
     limits: Limits,
 }
@@ -118,7 +119,7 @@ fn find_signer(state: State, body: Bytes, path: depot.Target) -> Option[(String,
 }
 
 fn ingest(req: std.http.Request, mut wire: std.http.Responder, state: State,
-    take path: depot.Target) -> Result[depot.Query, u16] waits {
+    take path: depot.Target, take slot: depot.UploadSlot) -> Result[depot.Query, u16] waits {
     let catalog = match path {
         CatalogPath(_, _) => true,
         PackPath(_) => false,
@@ -129,53 +130,110 @@ fn ingest(req: std.http.Request, mut wire: std.http.Responder, state: State,
     } else {
         state.limits.pack_bytes
     }
-    let mut body: Bytes = list.new()
-    let mut chunk: Bytes = list.with_capacity(order.min(max, 65536))
-    loop {
-        let n = std.http.read(mut wire, mut chunk) ?=> |error| error.status
-        if n == 0 {
+    let capacity = if let Some(raw) = std.http.field(req, b"content-length") {
+        int.parse_decimal_span(raw, 0, list.len(raw), max) ?=> |_| 413u16
+    } else {
+        max
+    }
+    let mut body: Bytes = (bound bytes int.saturating_add(capacity, 7) {
+        list.with_capacity(capacity)
+    }) ?=> |_| 503u16
+    while list.len(body) < capacity {
+        if (std.http.read(mut wire, mut body) ?=> |error| error.status) == 0 {
             break
         }
-        if n > max - list.len(body) {
+    }
+    if list.len(body) == capacity {
+        let mut probe: Bytes = list.with_capacity(1)
+        if (std.http.read(mut wire, mut probe) ?=> |error| error.status) != 0 {
             return Error(413)
         }
-        list.try_reserve(mut body, n) ?=> |_| 503u16
-        list.append(mut body, chunk)
-        list.clear(mut chunk)
     }
     let Some((take signer, take verified)) = find_signer(state, body, path) else {
         return Error(422)
     }
-    Ok(Upload(take path, take required, take signer, take verified, take body))
+    Ok(Upload(take path, take required, take signer, take verified, take body, take slot))
 }
 
 fn empty_writer(mut _out: Bytes, _write: scoped fn(Bytes) -> bool waits) -> bool noalloc {
     true
 }
 
-fn response(take outcome: depot.Answer, head: bool) -> Result[std.http.Outcome,
-    std.http.HandlerError] {
-    let depot.Answer(status, size, range, tag: take tag, body: take body) = take outcome
+const PRODUCER_BYTES: u64 = 65536
+
+const STREAM_BYTES: u64 = 1048576
+
+type Download: send {
+    pull: Sender[std.stream.Read],
+    offset: u64,
+    length: u64,
+}
+
+fn next_chunk(mut download: Download) -> Result[Option[std.stream.Piece], ()] waits {
+    if download.offset == download.length {
+        return Ok(None)
+    }
+    let chunk = order.min(depot.CHUNK_BYTES, download.length - download.offset)
+    let (to, from): (Sender[Result[std.stream.Slice, ()]], Receiver[Result[std.stream.Slice, ()]]) =
+        channel.new(1)
+    channel.send(download.pull, std.stream.Read(offset: download.offset, length: chunk,
+        reply: take to)) ?=> |_| ()
+    let slice = (channel.receive(from) ?=> |_| ())?
+    download.offset += std.stream.slice_len(slice)
+    Ok(Some(Lent(take slice)))
+}
+
+fn fields(status: u16, size: u64, range: Option[(u64, u64)], tag: Option[String]) -> List[(Bytes,
+    Bytes)] {
+    let mut result: List[(Bytes, Bytes)] = list.with_capacity(5)
+    list.push(mut result, (b"cache-control", b"private, no-store"))
+    if status == 401 {
+        list.push(mut result, (b"www-authenticate", b"Bearer"))
+    }
+    if let Some(value) = tag {
+        list.push(mut result, (b"etag", clone(string.as_bytes(value))))
+    }
+    if status == 200 || status == 206 || status == 416 {
+        list.push(mut result, (b"accept-ranges", b"bytes"))
+    }
+    if status == 200 || status == 206 {
+        list.push(mut result, (b"content-type", b"application/octet-stream"))
+    }
+    if status == 206 || status == 416 {
+        list.push(mut result, (b"content-range", std.http_range.content_range(size, range)))
+    }
+    take result
+}
+
+fn response(req: std.http.Request, take outcome: depot.Answer, head: bool) -> Result[
+    std.http.Outcome, std.http.HandlerError] {
+    let depot.Answer(status, size, range, tag: take tag, body: take body, stream: take stream) =
+        take outcome
+    let headers = fields(status, size, range, tag)
+    if let Some(take pull) = take stream {
+        let length = match range {
+            Some((lo, end)) => end - lo,
+            None => size,
+        }
+        let room = std.stream.Bounds(event_max: depot.CHUNK_BYTES, producer_bytes: PRODUCER_BYTES,
+            producer_steps: 1000000)
+        let driver = fn(take seed: std.stream.Seed, take reader: Sender[std.stream.Read]) waits {
+            std.stream.produce_pieces(take seed, Download(pull: take reader, offset: 0, length),
+                next_chunk)
+        }
+        let mut res = std.stream.spec_fixed(req, status, length, room, take pull, take driver)?
+        for (name, value) in headers {
+            std.stream.header(mut res, clone(name), clone(value))?
+        }
+        return Ok(Stream(take res))
+    }
     let mut res = if head && status == 200 {
         std.http.response_measured(200, size, empty_writer)?
     } else {
         std.http.response(status, take body, false)?
     }
-    std.http.header(mut res, b"cache-control", b"private, no-store")?
-    if status == 401 {
-        std.http.header(mut res, b"www-authenticate", b"Bearer")?
-    }
-    if let Some(value) = tag {
-        std.http.header(mut res, b"etag", clone(string.as_bytes(value)))?
-    }
-    if status == 200 || status == 206 || status == 416 {
-        std.http.header(mut res, b"accept-ranges", b"bytes")?
-    }
-    if status == 200 || status == 206 {
-        std.http.header(mut res, b"content-type", b"application/octet-stream")?
-    }
-    if status == 206 || status == 416 {
-        std.http.header(mut res, b"content-range", std.http_range.content_range(size, range))?
+    for (name, value) in headers {
+        std.http.header(mut res, clone(name), clone(value))?
     }
     Ok(Reply(take res))
 }
@@ -185,18 +243,26 @@ fn handle(req: std.http.Request, r: Region, mut wire: std.http.Responder, state:
     let head = std.http.method(req) == b"HEAD"
     let write = std.http.method(req) == b"PUT"
     let Some(access) = authority.authenticate(state.auth, req, r, host.wall_ms(state.clock)) else {
-        return response(depot.empty(401), head)
+        return response(req, depot.empty(401), head)
     }
     if write && access != Write {
-        return response(depot.empty(403), head)
+        return response(req, depot.empty(403), head)
     }
     let Some(take path) = target(req) else {
-        return response(depot.empty(404), head)
+        return response(req, depot.empty(404), head)
     }
+    let deadline = std.http.handler_deadline(req)
     let query = if write {
-        match ingest(req, mut wire, state, take path) {
+        let (to, from): (Sender[depot.UploadSlot], Receiver[depot.UploadSlot]) = channel.new(1)
+        if let Error(_) = channel.try_send(state.output, Admit(take to)) {
+            return response(req, depot.empty(503), head)
+        }
+        let Ok(take slot) = channel.receive_until(from, At(state.clock, deadline)) else {
+            return response(req, depot.empty(503), head)
+        }
+        match ingest(req, mut wire, state, take path, take slot) {
             Ok(take query) => take query,
-            Error(status) => return response(depot.empty(status), head),
+            Error(status) => return response(req, depot.empty(status), head),
         }
     } else {
         let wanted: std.http_range.Want = if std.http.field_at(req, b"range", 1) != None ||
@@ -214,22 +280,24 @@ fn handle(req: std.http.Request, r: Region, mut wire: std.http.Responder, state:
             b"if-range"))
     }
     let (to, back): (Sender[depot.Answer], Receiver[depot.Answer]) = channel.new(1)
-    let deadline = std.http.handler_deadline(req)
     let request = depot.Request(query: take query, deadline, result: take to)
-    if let Error(_) = channel.try_send(state.output, take request) {
-        return response(depot.empty(503), head)
+    if let Error(_) = channel.try_send(state.output, Serve(take request)) {
+        return response(req, depot.empty(503), head)
     }
     match channel.receive_until(back, At(state.clock, deadline)) {
-        Ok(take result) => response(take result, head),
-        Error(_) => response(depot.empty(504), head),
+        Ok(take result) => response(req, take result, head),
+        Error(_) => response(req, depot.empty(504), head),
     }
 }
 
 fn make_routes() -> Result[std.router.Router[State], Error] {
     let mut routes: std.router.Builder[State] = std.router.builder()
     for method in["GET", "HEAD", "PUT"] {
-        std.router.add(mut routes, method, "/p/{name}", std.router.raw(
-            handle)) ?=> |_| Configuration
+        let mut pack = std.router.raw(handle)
+        if method == "GET" {
+            pack.stream_bytes = Some(STREAM_BYTES)
+        }
+        std.router.add(mut routes, method, "/p/{name}", take pack) ?=> |_| Configuration
         std.router.add(mut routes, method, "/c/{name}/{scope}", std.router.raw(
             handle)) ?=> |_| Configuration
     }
@@ -246,11 +314,13 @@ type Server: send {
     state: State,
     connection_state_bytes: u64,
     stop: Receiver[u64],
+    shutdown: depot.Shutdown,
 }
 
 fn serve_http(take job: Server) -> Result[(), Error] waits {
     let Server(ingress: take ingress, clock, tasks, err, http: take http, routes: take router,
-        state: take state, connection_state_bytes, stop: take stop) = take job
+        state: take state, connection_state_bytes, stop: take stop, shutdown: take shutdown) =
+        take job
     let factory: scoped[view] fn() -> std.http.ConnectionPlan[State, ()] = fn() ->
         std.http.ConnectionPlan[State, ()] {
         let local = State(auth: authority.share(state.auth), builders: clone(state.builders),
@@ -263,6 +333,7 @@ fn serve_http(take job: Server) -> Result[(), Error] waits {
         _held: ()) -> bool {
         false
     }, fn(take _held: ()) {}, std.upgrade.no_session, Some(take stop)) ?=> Http
+    let _ = take shutdown
     Ok(())
 }
 
@@ -292,14 +363,17 @@ fn admit(keys: List[Bytes], mut seen: std.set.Set[String]) -> Result[List[(Strin
 }
 
 pub fn serve(take listeners: List[Listener], take tls: std.https.Server, take db: store.Db,
-    take objects: s3.Client, take config: Config, clock: Clock, random: Random, tasks: Tasks,
+    take objects: List[s3.Client], take config: Config, clock: Clock, random: Random, tasks: Tasks,
     err: Stderr, take stop: Receiver[u64]) -> Result[(), Error] waits {
     let limits = config.limits
+    let largest = order.max(limits.pack_bytes, limits.catalog_bytes)
+    let lanes = list.len(objects)
     if limits.pack_bytes == 0 || limits.catalog_bytes == 0 || limits.queue == 0 ||
-        limits.server_bytes == 0 || limits.connection_state_bytes == 0 ||
-        config.retention.collect_ms == 0 || config.retention.object_ms == 0 ||
-        config.auth.read_token == None && config.auth.write_token == None && !oidc_configured(
-        config.auth) || (list.len(config.builders) == 0 && list.len(config.trusted_testers) == 0) {
+        limits.server_bytes == 0 || limits.connection_state_bytes == 0 || lanes < 2 ||
+        limits.upload_bytes < largest || config.retention.collect_ms == 0 ||
+        config.retention.object_ms == 0 || config.auth.read_token == None &&
+        config.auth.write_token == None && !oidc_configured(config.auth) || (list.len(
+        config.builders) == 0 && list.len(config.trusted_testers) == 0) {
         return Error(Configuration)
     }
     if let Some(token) = config.auth.read_token {
@@ -310,20 +384,34 @@ pub fn serve(take listeners: List[Listener], take tls: std.https.Server, take db
     let mut ids: std.set.Set[String] = std.set.new()
     let builders = admit(config.builders, mut ids)?
     let testers = admit(config.trusted_testers, mut ids)?
-    let storage = depot.open(take db, take objects, config.retention, random, clock) ?=> Store
-    let (send_requests, receive_requests): (Sender[depot.Request], Receiver[depot.Request]) =
+    let storage = depot.open(take db, config.retention, random, clock) ?=> Store
+    let (send_requests, receive_requests): (Sender[depot.Message], Receiver[depot.Message]) =
         channel.new(limits.queue)
+    let shutdown = depot.Shutdown(inbox: channel.sender(send_requests)) ?=> |_| Configuration
     let state = State(auth: authority.share(config.auth), builders: take builders,
-        testers: take testers, output: take send_requests, clock, limits: clone(limits))
+        testers: take testers, output: channel.sender(send_requests), clock, limits: clone(limits))
     let mut http: std.http.Config = clone(config.http)
     http.refuse_max = 0
-    http.body_max = order.max(limits.pack_bytes, limits.catalog_bytes)
+    http.body_max = largest
+    http.streams_max = lanes
+    if http.heartbeat_ms == 0 {
+        http.heartbeat_ms = http.write_ms
+    }
     let job = Server(ingress: TlsListeners(take listeners, std.https.terminator(take tls)), clock,
         tasks, err, http: take http, routes: make_routes()?, state: take state,
-        connection_state_bytes: limits.connection_state_bytes, stop: take stop)
+        connection_state_bytes: limits.connection_state_bytes, stop: take stop,
+        shutdown: take shutdown)
     let refresh = authority.start_refresh(config.auth, tasks, clock, err)
     let child = task.spawn(tasks, bytes limits.server_bytes, take job, serve_http)
-    depot.run(take storage, take receive_requests, err)
+    let mut clients: List[s3.Requests] = list.with_capacity(lanes)
+    let mut workers: List[Option[s3.Workers]] = list.with_capacity(lanes)
+    for take client in take objects {
+        let (take requests, take lifetime) = s3.split(take client)
+        list.push(mut clients, take requests)
+        list.push(mut workers, take lifetime)
+    }
+    depot.run(take storage, take receive_requests, send_requests, take clients, limits.queue,
+        limits.upload_bytes / largest, tasks, err)
     if let Some(take worker) = take refresh {
         let _ = std.task.cancel_join(take worker)
     }
