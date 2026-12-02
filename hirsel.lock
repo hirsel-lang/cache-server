@@ -1,0 +1,30 @@
+# hirsel.lock: written by hirsel; do not edit.
+version = 2
+
+[[package]]
+id = "github.com/hirsel-lang/cache_server@1"
+version = "1.0.0"
+source = "member:."
+edges = ["runner@1", "std@1", "store@1"]
+
+[[package]]
+id = "hirsel.ai/h2@4"
+version = "4.1.0"
+root = "sha256:bbf14fdc411a7a8e23323dfe9fb83a2794f6dda7efd66c0d4e1f439f31a977fc"
+source = "via:runner@1"
+edges = ["std@1"]
+
+[[package]]
+id = "runner@1"
+source = "toolchain"
+edges = ["hirsel.ai/h2@4", "std@1", "store@1"]
+
+[[package]]
+id = "std@1"
+source = "toolchain"
+edges = []
+
+[[package]]
+id = "store@1"
+source = "toolchain"
+edges = ["std@1"]

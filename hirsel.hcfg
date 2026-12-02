@@ -1,0 +1,19 @@
+pkg_v1.Package(
+    name: "github.com/hirsel-lang/cache_server",
+    version: "1.0.0",
+    min_hirsel: "0.4.5",
+    description: Some("Signed .hpack artifact depot Place for Hirsel."),
+    charge: ChargeV1,
+    sources: [("hpack.hirsel", "hpack"), ("authority.hirsel", "authority"), ("depot.hirsel", "depot"), ("place.hirsel", "place"), ("main.hirsel", "main")],
+    program: Some(Program(module: Some("main"))),
+    tests: Some(Tests(sources: [("tests/fixtures.hirsel", "laws"), ("tests/laws.hirsel", "laws")],
+        root_limit: Some(1073741824), grants: [Clock, Random, Tasks,
+            Net(Listen(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535)),
+            Net(Connect(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535)),
+            Net(Tls("cache.test 0-65535 Roots=sha256:53906a94010232965ca60d2a9d442f91dd1e70eab302bc5099f527e0db425d85"))], runs: [])),
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("runner", Toolchain(package: "runner", major: 1, authority: [])),
+        ("store", Toolchain(package: "store", major: 1, authority: [])),
+    ],
+)

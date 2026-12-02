@@ -1,0 +1,106 @@
+pub type Access: key = Read | Write
+
+pub type Workload: shareable + send {
+    repository_id: String,
+    workflow: String,
+    write_ref: String
+}
+
+pub type Oidc: shareable + send {
+    issuer: String,
+    audience: String,
+    algorithm: std.jwt.Alg,
+    keys: std.jwt.PublicKeys,
+    workload: Workload
+}
+
+pub type Policy: shareable + send {
+    read_token: Option[Inline[u8, 32]],
+    write_token: Option[Inline[u8, 32]],
+    oidc: Option[Oidc]
+}
+
+// These tags are computed from operator-provided Secret grants at startup.
+pub fn token_tag(token: Secret) -> Result[Inline[u8, 32], ()] {
+    let tag = secret.hmac_sha256(token, b"hirsel.cache-server.bearer.v1") ?=> |_| ()
+    let mut fixed: Inline[u8, 32] =[0u8; 32]
+    for i in 0u64 .. 32 {
+        fixed[i] = tag[i]
+    }
+    Ok(fixed)
+}
+
+fn token_matches(tag: Inline[u8, 32], expected: Option[Inline[u8, 32]]) -> bool noalloc {
+    let Some(value) = expected else {
+        return false
+    }
+    let mut different = 0u8
+    for i in 0u64 .. 32 {
+        different |= tag[i] ^ value[i]
+    }
+    different == 0u8
+}
+
+fn claim(doc: std.json.Json, path: String) -> Option[String] {
+    let node = std.json.pointer(doc, path)?
+    let text = std.json.as_text(node)?
+    if text == "" {
+        return None
+    }
+    Some(string.from(text))
+}
+
+fn oidc_access(policy: Oidc, raw: Bytes, r: Region, now: u64) -> Option[Access] {
+    if policy.issuer == "" || policy.audience == "" || policy.workload.repository_id == "" ||
+        policy.workload.workflow == "" || policy.workload.write_ref == "" {
+        return None
+    }
+    if policy.algorithm != Rs256 && policy.algorithm != Es256 && policy.algorithm != EdDsa {
+        return None
+    }
+    let Some(compact) = string.view_utf8(raw) else {
+        return None
+    }
+    let rules = std.jwt.Rules(allow: std.jwt.allow(policy.algorithm), now_secs: now / 1000,
+        leeway_secs: 0, iss: Some(clone(policy.issuer)), aud: Some(clone(policy.audience)),
+        require_exp: true)
+    let Ok(jwt) = std.jwt.verify_jwt_public(compact, rules, policy.keys) else {
+        return None
+    }
+    let Ok(doc) = std.json.parse(r, jwt.claims.json) else {
+        return None
+    }
+    let repository_id = claim(doc, "/repository_id")?
+    let workflow = claim(doc, "/workflow_ref")?
+    let ref = claim(doc, "/ref")?
+    let event = claim(doc, "/event_name")?
+    if repository_id != policy.workload.repository_id || workflow !=
+        "\(policy.workload.workflow)@\(ref)" {
+        return None
+    }
+    if event == "pull_request" && std.string.starts_with(ref, "refs/pull/") && std.string.ends_with(
+        ref, "/merge") {
+        return Some(Read)
+    }
+    if event == "push" && ref == policy.workload.write_ref {
+        return Some(Write)
+    }
+    None
+}
+
+pub fn authenticate(policy: Policy, req: std.http.Request, r: Region, now: u64) -> Option[Access] {
+    let Ok(Some(token)) = std.http.bearer_token(req) else {
+        return None
+    }
+    let tag = std.hmac.sha256(token, b"hirsel.cache-server.bearer.v1")
+    if token_matches(tag, policy.write_token) {
+        return Some(Write)
+    }
+    if token_matches(tag, policy.read_token) {
+        return Some(Read)
+    }
+    let Some(oidc) = view policy.oidc else {
+        return None
+    }
+    oidc_access(oidc, token, r, now)
+}

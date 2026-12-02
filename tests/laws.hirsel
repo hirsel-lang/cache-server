@@ -1,0 +1,333 @@
+const SCOPE: String = "0000000000000000000000000000000000000000000000000000000000000001"
+
+fn reader_token() -> Bytes {
+    clone(b"fixture-reader")
+}
+
+fn writer_token() -> Bytes {
+    clone(b"fixture-writer")
+}
+
+fn binary(text: String) -> Bytes {
+    let mut body: Bytes = list.new()
+    assert(std.base64.decode_url(mut body, string.as_bytes(text), false))
+    take body
+}
+
+fn pack_path(name: String) -> String {
+    "/p/\(name)"
+}
+
+fn catalog_path() -> String {
+    "/c/\(BUILDER)/\(SCOPE)"
+}
+
+type Site: send {
+    address: Addr,
+    roots: Bytes,
+    net: Net,
+    clock: Clock,
+}
+
+type Reply: send {
+    status: u16,
+    body: Bytes,
+    etag: Option[Bytes],
+    length: Option[Bytes],
+    range: Option[Bytes],
+}
+
+fn field(head: std.http_client.ResponseHead, field_name: Bytes) -> Option[Bytes] {
+    for i in 0u64 .. std.http_client.field_count(head) {
+        let (name, value) = option.unwrap(std.http_client.field_at(head, i))
+        if std.http1.equal_ascii(name, field_name) {
+            return Some(clone(value))
+        }
+    }
+    None
+}
+
+fn call(site: Site, method: String, path: String, token: Bytes, extra: List[(String, Bytes)],
+    body: Bytes) -> Reply waits {
+    let due = std.clock.deadline_after_ms(host.mono_ns(site.clock), 10000)
+    let mut connection = result.unwrap(std.http_client.open_tls(site.net, site.address,
+        "cache.test", "cache.test", Roots(clone(site.roots)), site.clock, due))
+    let mut headers: List[std.http_client.Header] = list.new()
+    if list.len(token) != 0 {
+        let mut bearer: Bytes = clone(b"Bearer ")
+        list.append(mut bearer, token)
+        list.push(mut headers, std.http_client.Header(name: "authorization", value: Public(
+            take bearer)))
+    }
+    for (name, value) in extra {
+        list.push(mut headers, std.http_client.Header(name: clone(name), value: Public(clone(
+            value))))
+    }
+    let request = std.http_client.Request(method: clone(method), target: clone(path),
+        headers: take headers, body: Fixed(list.len(body)))
+    result.unwrap(std.http_client.start(mut connection, request, due))
+    if list.len(body) != 0 {
+        result.unwrap(std.http_client.write(mut connection, body))
+    }
+    result.unwrap(std.http_client.finish_request(mut connection, 65536))
+    let (status, take etag, take length, take range) = {
+        let head = std.http_client.head(connection)
+        (std.http_client.status(head), field(head, b"etag"), field(head, b"content-length"), field(
+            head, b"content-range"))
+    }
+    let mut output: Bytes = list.with_capacity(65536)
+    while result.unwrap(std.http_client.read(mut connection, mut output)) != 0 {}
+    Reply(status, body: take output, etag: take etag, length: take length, range: take range)
+}
+
+fn create(site: Site, path: String, token: Bytes, body: Bytes) -> Reply waits {
+    call(site, "PUT", path, token,[("if-none-match", b"*")], body)
+}
+
+fn get(site: Site, path: String, token: Bytes) -> Reply waits {
+    call(site, "GET", path, token,[], b"")
+}
+
+type Job: send {
+    listeners: List[Listener],
+    tls: std.https.Server,
+    bucket: std.sim.s3.Endpoint,
+    bucket_time: Clock,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    stop: Receiver[u64],
+}
+
+fn client(job: Job, prefix: String) -> std.object.Client waits {
+    let root = result.unwrap(secret.seal(clone(b"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"), "kdf"))
+    let keys = std.cred.from_secret("AKIAIOSFODNN7EXAMPLE", take root, "")
+    let bucket = std.object.Bucket(endpoint: "http://s3.test:8080", aws_region: "us-east-1",
+        bucket: "bucket", prefix: "\(prefix)/", style: Virtual)
+    let lanes = std.object.LaneConfig(requested_lanes: 1, lane_bytes: 1048576)
+    let due = std.clock.deadline_after_ms(host.mono_ns(job.bucket_time), 30000)
+    result.unwrap(std.object.start_simulated(job.bucket, job.tasks, take bucket, take keys,
+        job.bucket_time, job.random, lanes, due))
+}
+
+fn serve(take job: Job) -> Result[(), place.Error] waits {
+    let ledger = client(job, "ledger")
+    let objects = client(job, "objects")
+    let Job(listeners: take listeners, tls: take tls, bucket: _, bucket_time, clock, random, tasks,
+        stop: take stop) = take job
+    let lanes = std.object.LaneConfig(requested_lanes: 1, lane_bytes: 1048576)
+    let opening = store.writer_opening(Bucket(lanes), 134217728, store.default_settings())
+    let opened = match store.open_authority(tasks, store.object_authority(take ledger, "bucket",
+        30000), bucket_time, random, take opening) {
+        Ok(take db) => take db,
+        Error(store.Refusal(error: take problem, ..)) => result.unwrap(Error(take problem)),
+    }
+    let mut http = std.http.defaults()
+    http.sockets_max = 8
+    http.conns_max = 8
+    http.http_max = 8
+    http.handler_bytes = 8388608
+    let keys = result.unwrap(std.jwt.jwks_public(JWKS))
+    let oidc = authority.Oidc(issuer: "https://issuer.example", audience: "cache-test",
+        algorithm: EdDsa, keys: take keys, workload: authority.Workload(repository_id: "17",
+        workflow: "owner/repo/.github/workflows/build.yml", write_ref: "refs/heads/main"))
+    let reader = result.unwrap(secret.seal(reader_token(), "mac"))
+    let writer = result.unwrap(secret.seal(writer_token(), "mac"))
+    let policy = authority.Policy(read_token: Some(result.unwrap(authority.token_tag(reader))),
+        write_token: Some(result.unwrap(authority.token_tag(writer))), oidc: Some(take oidc))
+    let config = place.Config(auth: take policy, builders: [binary(PUBLIC_KEY)], http: take http,
+        limits: place.Limits(pack_bytes: 65536, catalog_bytes: 32768, queue: 4,
+        server_bytes: 134217728, connection_state_bytes: 1048576), retention: depot.Policy(
+        max_bytes: 1048576, catalog_budget: 65536, catalog_ttl_ms: 60000, orphan_grace_ms: 400,
+        collect_ms: 50, object_ms: 5000))
+    let (silent, _) = provide.stderr(bytes 0, None)
+    result.unwrap(place.serve(take listeners, take tls, take opened, take objects, config, clock,
+        random, tasks, silent, take stop))
+    Ok(())
+}
+
+type Harness {
+    site: Site,
+    child: Task[Result[(), place.Error]],
+    bucket: std.sim.bucket.Bucket,
+    stop: Sender[u64],
+}
+
+fn start_site(net: Net, clock: Clock, random: Random, tasks: Tasks) -> Harness waits {
+    let simulated = std.sim.bucket.start(tasks, clock, std.sim.bucket.spec(123))
+    let seed = provide.random(6455)
+    let mut ca_public: Bytes = list.with_capacity(65)
+    let ca_key = result.unwrap(secret.sign_key(P256, seed, "sign(p256)", mut ca_public))
+    let issuer = std.x509_build.Issuer(key: take ca_key, public: take ca_public,
+        common_name: "wss law CA")
+    let before = option.unwrap(std.time.from_unix_ms(0))
+    let after = option.unwrap(std.time.from_unix_ms(4102444800000))
+    let mut ca: Bytes = list.new()
+    result.unwrap(std.x509_build.ca_p256(mut ca, issuer, seed, 1, before, after))
+    let mut roots: Bytes = list.new()
+    result.unwrap(std.pem.write(mut roots, Certificate, ca, 65536))
+    let mut public: Bytes = list.with_capacity(65)
+    let key = result.unwrap(secret.sign_key(P256, seed, "tls_serve sign(p256)", mut public))
+    let mut leaf: Bytes = list.new()
+    result.unwrap(std.x509_build.leaf_p256(mut leaf, issuer, seed, public, 2, "cache.test",[Dns(
+        "cache.test")], before, after))
+    let mut chain: List[Bytes] = list.new()
+    list.push(mut chain, take leaf)
+    let mut identities: List[std.https.Identity] = list.new()
+    list.push(mut identities, std.https.Identity(names: ["cache.test"], chain: take chain,
+        key: take key))
+    let tls = option.unwrap(std.https.server(take identities))
+    let (take listener, address) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
+    let mut listeners: List[Listener] = list.new()
+    list.push(mut listeners, take listener)
+    let (send_stop, stop): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let job = Job(listeners: take listeners, tls: take tls, bucket: simulated.endpoint,
+        bucket_time: simulated.time, clock, random, tasks, stop: take stop)
+    let child = task.spawn(tasks, bytes 536870912, take job, serve)
+    Harness(site: Site(address, roots: take roots, net, clock), child: take child,
+        bucket: take simulated, stop: take send_stop)
+}
+
+fn finish_site(take harness: Harness) -> std.sim.s3.Report waits {
+    let Harness(site, child: take child, bucket: take bucket, stop: take stop) = take harness
+    let _ = channel.try_send(stop, std.clock.deadline_after_ms(host.mono_ns(site.clock), 1000))
+    result.unwrap(result.unwrap(task.join(take child)))
+    std.sim.bucket.finish(take bucket)
+}
+
+fn exercise(net: Net, clock: Clock, random: Random, tasks: Tasks, law: fn(Site) waits) ->
+    std.sim.s3.Report waits {
+    let harness = start_site(net, clock, random, tasks)
+    law(harness.site)
+    finish_site(take harness)
+}
+
+fn round_trip(site: Site) waits {
+    let path = pack_path(PACK_NAME)
+    let missing = get(site, path, reader_token())
+    assert(missing.status == 404)
+    let first = create(site, path, writer_token(), binary(PACK))
+    assert(first.status == 201)
+    assert(create(site, path, writer_token(), binary(PACK)).status == 412)
+    let full = get(site, path, reader_token())
+    assert(full.status == 200 && full.body == binary(PACK))
+    let head = call(site, "HEAD", path, reader_token(),[("range", b"bytes=24-28")], b"")
+    assert(head.status == 200 && head.body == b"" && head.etag == full.etag)
+    assert(head.length == Some(b"332"))
+    let part = call(site, "GET", path, reader_token(),[("range", b"bytes=24-28")], b"")
+    assert(part.status == 206 && part.body == b"depot")
+    assert(part.range == Some(b"bytes 24-28/332"))
+    let suffix = call(site, "GET", path, reader_token(),[("range", b"bytes=-8")], b"")
+    assert(suffix.status == 206 && suffix.body == b"HPACKEND")
+    let rejected = call(site, "GET", path, reader_token(),[("range", b"bytes=999-")], b"")
+    assert(rejected.status == 416 && rejected.range == Some(b"bytes */332"))
+    assert(create(site, catalog_path(), writer_token(), binary(WRONG_LISTING)).status == 422)
+    let saved = create(site, catalog_path(), writer_token(), binary(CATALOG))
+    assert(saved.status == 201)
+    let cat = get(site, catalog_path(), reader_token())
+    assert(cat.status == 200 && cat.body == binary(CATALOG) && cat.etag == saved.etag)
+    let same = call(site, "GET", catalog_path(), reader_token(),[("if-none-match", option.unwrap(
+        clone(cat.etag)))], b"")
+    assert(same.status == 304 && same.body == b"")
+    let stale = call(site, "PUT", catalog_path(), writer_token(),[("if-match", b"\"stale\"")],
+        binary(EMPTY_CATALOG))
+    assert(stale.status == 412 && get(site, catalog_path(), reader_token()).body == binary(CATALOG))
+}
+
+@test
+fn depot_protocol(clock: Clock, random: Random, tasks: Tasks, net: Net) -> Result[(),
+    String] waits {
+    let _ = exercise(net, clock, random, tasks, round_trip)
+    Ok(())
+}
+
+fn refuses_unsigned(site: Site) waits {
+    for (name, fixture) in[
+        (BAD_SIGNATURE_NAME, BAD_SIGNATURE),
+        (BAD_BODY_NAME, BAD_BODY),
+        (BAD_OFFSET_NAME, BAD_OFFSET),
+        (BAD_KIND_NAME, BAD_KIND),
+    ] {
+        let path = pack_path(name)
+        assert(create(site, path, writer_token(), binary(fixture)).status == 422)
+        assert(get(site, path, reader_token()).status == 404)
+    }
+    assert(create(site, pack_path(ORPHAN_NAME), writer_token(), binary(PACK)).status == 422)
+    assert(get(site, pack_path(ORPHAN_NAME), reader_token()).status == 404)
+    assert(create(site, pack_path(WIDE_PACK_NAME), writer_token(), binary(WIDE_PACK)).status == 201)
+    assert(get(site, pack_path(WIDE_PACK_NAME), reader_token()).body == binary(WIDE_PACK))
+}
+
+@test
+fn signed_ingest(clock: Clock, random: Random, tasks: Tasks, net: Net) -> Result[(), String] waits {
+    let _ = exercise(net, clock, random, tasks, refuses_unsigned)
+    Ok(())
+}
+
+fn access(site: Site) waits {
+    let path = pack_path(PACK_NAME)
+    assert(get(site, path, b"").status == 401)
+    assert(create(site, path, reader_token(), binary(PACK)).status == 403)
+    assert(create(site, path, binary(READ_JWT), binary(PACK)).status == 403)
+    for refused in[PR_MAIN_JWT, WRONG_AUD_JWT, WRONG_REPO_JWT, EXPIRED_JWT] {
+        assert(get(site, path, binary(refused)).status == 401)
+        assert(create(site, path, binary(refused), binary(PACK)).status == 401)
+    }
+    assert(create(site, path, binary(WRITE_JWT), binary(PACK)).status == 201)
+    let written = get(site, path, binary(READ_JWT))
+    assert(written.status == 200 && written.body == binary(PACK))
+    assert(get(site, path, b"unknown").status == 401)
+}
+
+@test
+fn bearer_authority(clock: Clock, random: Random, tasks: Tasks, net: Net) -> Result[(),
+    String] waits {
+    let _ = exercise(net, clock, random, tasks, access)
+    Ok(())
+}
+
+fn until_absent(site: Site, path: String) waits {
+    let due = std.clock.deadline_after_ms(host.mono_ns(site.clock), 5000)
+    loop {
+        let current = get(site, path, reader_token())
+        if current.status == 404 {
+            return
+        }
+        assert(current.status == 200 && host.mono_ns(site.clock) < due)
+        std.clock.sleep_ns(site.clock, 20000000)
+    }
+}
+
+fn collect(site: Site) waits {
+    let listed = pack_path(PACK_NAME)
+    let orphan = pack_path(ORPHAN_NAME)
+    assert(create(site, listed, writer_token(), binary(PACK)).status == 201)
+    let index = create(site, catalog_path(), writer_token(), binary(CATALOG))
+    assert(index.status == 201)
+    assert(create(site, orphan, writer_token(), binary(ORPHAN)).status == 201)
+    until_absent(site, orphan)
+    assert(get(site, listed, reader_token()).body == binary(PACK))
+    let replaced = call(site, "PUT", catalog_path(), writer_token(),[("if-match", option.unwrap(
+        clone(index.etag)))], binary(EMPTY_CATALOG))
+    assert(replaced.status == 201)
+    until_absent(site, listed)
+    assert(get(site, catalog_path(), reader_token()).body == binary(EMPTY_CATALOG))
+}
+
+@test
+fn bucket_collection(clock: Clock, random: Random, tasks: Tasks, net: Net) -> Result[(),
+    String] waits {
+    let report = exercise(net, clock, random, tasks, collect)
+    let mut reclaimed = 0u64
+    for request in report.requests {
+        if request.method == "DELETE" && request.applied && std.string.starts_with(request.key,
+            "objects/packs/") {
+            if let Some(_) = map.get(report.objects, request.key) {
+                fail("reclaimed pack bytes survived in the bucket")
+            }
+            reclaimed += 1
+        }
+    }
+    assert(reclaimed == 2)
+    Ok(())
+}

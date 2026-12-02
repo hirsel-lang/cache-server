@@ -1,0 +1,308 @@
+pub type Limits: shareable + send {
+    pack_bytes: u64,
+    catalog_bytes: u64,
+    queue: u64,
+    server_bytes: u64,
+    connection_state_bytes: u64,
+}
+
+pub type Config: shareable + send {
+    auth: authority.Policy,
+    builders: List[Bytes],
+    http: std.http.Config,
+    limits: Limits,
+    retention: depot.Policy,
+}
+
+type State: send {
+    auth: authority.Policy,
+    builders: List[(String, Bytes)],
+    output: Sender[depot.Request],
+    clock: Clock,
+    limits: Limits,
+}
+
+pub type Error: send = Configuration | Store(store.Error) | Http(std.http.ServeError) | Child
+
+fn hash_path(value: String) -> bool noalloc {
+    let octets = string.as_bytes(value)
+    if list.len(octets) != 64 {
+        return false
+    }
+    for b in octets {
+        if !(b >= b'0' && b <= b'9') && !(b >= b'a' && b <= b'f') {
+            return false
+        }
+    }
+    true
+}
+
+fn target(req: std.http.Request) -> Option[depot.Target] {
+    if list.len(std.http.query(req)) != 0 {
+        return None
+    }
+    let name = std.http.capture(req, "name")?
+    if !hash_path(name) {
+        return None
+    }
+    if let Some(scope) = std.http.capture(req, "scope") {
+        if !hash_path(scope) {
+            return None
+        }
+        let canonical = "/c/\(name)/\(scope)"
+        if std.http.target(req) != string.as_bytes(canonical) {
+            return None
+        }
+        return Some(CatalogPath(string.from(name), string.from(scope)))
+    }
+    let canonical = "/p/\(name)"
+    if std.http.target(req) != string.as_bytes(canonical) {
+        return None
+    }
+    Some(PackPath(string.from(name)))
+}
+
+fn copy_header(req: std.http.Request, field: Bytes) -> Option[Bytes] {
+    let value = std.http.field(req, field)?
+    Some(clone(value))
+}
+
+fn condition(req: std.http.Request, catalog: bool) -> Result[depot.Condition, u16] {
+    let none = std.http.field(req, b"if-none-match")
+    let prior = std.http.field(req, b"if-match")
+    if std.http.field_at(req, b"if-match", 1) != None || std.http.field_at(req, b"if-none-match",
+        1) != None || (none != None && prior != None) {
+        return Error(400)
+    }
+    if let Some(value) = none {
+        if value == b"*" {
+            return Ok(Absent)
+        }
+    }
+    if catalog {
+        if let Some(value) = prior {
+            return Ok(Match(clone(value)))
+        }
+    }
+    Error(428)
+}
+
+fn find_signer(state: State, body: Bytes, path: depot.Target) -> Option[(String, hpack.Verified)] {
+    let catalog = match path {
+        CatalogPath(_, _) => true,
+        PackPath(_) => false,
+    }
+    for (id, key) in state.builders {
+        if let CatalogPath(named, _) = path {
+            if named != id {
+                continue
+            }
+        }
+        if let Ok(take checked) = hpack.verify(body, key, catalog) {
+            return Some((clone(id), take checked))
+        }
+    }
+    None
+}
+
+fn ingest(req: std.http.Request, mut wire: std.http.Responder, state: State,
+    take path: depot.Target) -> Result[depot.Query, u16] waits {
+    let catalog = match path {
+        CatalogPath(_, _) => true,
+        PackPath(_) => false,
+    }
+    let required = condition(req, catalog)?
+    let max = if catalog {
+        state.limits.catalog_bytes
+    } else {
+        state.limits.pack_bytes
+    }
+    let mut body: Bytes = list.new()
+    let mut chunk: Bytes = list.with_capacity(order.min(max, 65536))
+    loop {
+        let n = std.http.read(mut wire, mut chunk) ?=> |error| error.status
+        if n == 0 {
+            break
+        }
+        if n > max - list.len(body) {
+            return Error(413)
+        }
+        list.try_reserve(mut body, n) ?=> |_| 503u16
+        list.append(mut body, chunk)
+        list.clear(mut chunk)
+    }
+    let Some((take signer, take verified)) = find_signer(state, body, path) else {
+        return Error(422)
+    }
+    Ok(Upload(take path, take required, take signer, take verified, take body))
+}
+
+fn empty_writer(mut _out: Bytes, _write: scoped fn(Bytes) -> bool waits) -> bool noalloc {
+    true
+}
+
+fn response(take outcome: depot.Answer, head: bool) -> Result[std.http.Outcome,
+    std.http.HandlerError] {
+    let depot.Answer(status, size, range, tag: take tag, body: take body) = take outcome
+    let mut res = if head && status == 200 {
+        std.http.response_measured(200, size, empty_writer)?
+    } else {
+        std.http.response(status, take body, false)?
+    }
+    std.http.header(mut res, b"cache-control", b"private, no-store")?
+    if status == 401 {
+        std.http.header(mut res, b"www-authenticate", b"Bearer")?
+    }
+    if let Some(value) = tag {
+        std.http.header(mut res, b"etag", clone(string.as_bytes(value)))?
+    }
+    if status == 200 || status == 206 || status == 416 {
+        std.http.header(mut res, b"accept-ranges", b"bytes")?
+    }
+    if status == 200 || status == 206 {
+        std.http.header(mut res, b"content-type", b"application/octet-stream")?
+    }
+    if status == 206 || status == 416 {
+        std.http.header(mut res, b"content-range", std.http_object.content_range(size, range))?
+    }
+    Ok(Reply(take res))
+}
+
+fn handle(req: std.http.Request, r: Region, mut wire: std.http.Responder, state: State) -> Result[
+    std.http.Outcome, std.http.HandlerError] waits {
+    let head = std.http.method(req) == b"HEAD"
+    let write = std.http.method(req) == b"PUT"
+    let Some(access) = authority.authenticate(state.auth, req, r, host.wall_ms(state.clock)) else {
+        return response(depot.empty(401), head)
+    }
+    if write && access != Write {
+        return response(depot.empty(403), head)
+    }
+    let Some(take path) = target(req) else {
+        return response(depot.empty(404), head)
+    }
+    let query = if write {
+        match ingest(req, mut wire, state, take path) {
+            Ok(take query) => take query,
+            Error(status) => return response(depot.empty(status), head),
+        }
+    } else {
+        let wanted: std.object.Want = if std.http.field_at(req, b"range", 1) != None ||
+            std.http.field_at(req, b"if-range", 1) != None {
+            Whole
+        } else if let Some(raw) = std.http.field(req, b"range") {
+            match std.http_object.parse_range(raw) {
+                Some(want) => want,
+                None => Whole
+            }
+        } else {
+            Whole
+        }
+        Read(take path, head, wanted, copy_header(req, b"if-none-match"), copy_header(req,
+            b"if-range"))
+    }
+    let (to, back): (Sender[depot.Answer], Receiver[depot.Answer]) = channel.new(1)
+    let deadline = std.http.handler_deadline(req)
+    let request = depot.Request(query: take query, deadline, result: take to)
+    if let Error(_) = channel.try_send(state.output, take request) {
+        return response(depot.empty(503), head)
+    }
+    match channel.receive_until(back, At(state.clock, deadline)) {
+        Ok(take result) => response(take result, head),
+        Error(_) => response(depot.empty(504), head),
+    }
+}
+
+fn make_routes() -> Result[std.router.Router[State], Error] {
+    let mut routes: std.router.Builder[State] = std.router.builder()
+    for method in["GET", "HEAD", "PUT"] {
+        std.router.add(mut routes, method, "/p/{name}", std.router.raw(
+            handle)) ?=> |_| Configuration
+        std.router.add(mut routes, method, "/c/{name}/{scope}", std.router.raw(
+            handle)) ?=> |_| Configuration
+    }
+    Ok(std.router.build(take routes) ?=> |_| Configuration)
+}
+
+type Server: send {
+    ingress: std.http.Ingress,
+    clock: Clock,
+    tasks: Tasks,
+    err: Stderr,
+    http: std.http.Config,
+    routes: std.router.Router[State],
+    state: State,
+    connection_state_bytes: u64,
+    stop: Receiver[u64],
+}
+
+fn serve_http(take job: Server) -> Result[(), Error] waits {
+    let Server(ingress: take ingress, clock, tasks, err, http: take http, routes: take router,
+        state: take state, connection_state_bytes, stop: take stop) = take job
+    let factory: scoped[view] fn() -> std.http.ConnectionPlan[State, ()] = fn() ->
+        std.http.ConnectionPlan[State, ()] {
+        let local = State(auth: clone(state.auth), builders: clone(state.builders),
+            output: channel.sender(state.output), clock, limits: clone(state.limits))
+        std.http.ConnectionPlan(state: take local, retire: None)
+    }
+    std.http.serve_connection_ingress(take ingress, clock, tasks, err, take http, take router,
+        connection_state_bytes, factory, fn(_state: State, _end: std.http.RequestEnd) {}, fn(
+        _held: ()) -> bool {
+        false
+    }, fn(take _held: ()) {}, std.upgrade.no_session, Some(take stop)) ?=> Http
+    Ok(())
+}
+
+// The caller creates the Store writer on an objects@1 authority and supplies a separate
+// object client for pack bytes. The serving task retains sole ownership of the writer.
+fn oidc_configured(auth: authority.Policy) -> bool noalloc {
+    if let Some(_) = view auth.oidc {
+        true
+    } else {
+        false
+    }
+}
+
+pub fn serve(take listeners: List[Listener], take tls: std.https.Server, take db: store.Db,
+    take objects: std.object.Client, config: Config, clock: Clock, random: Random, tasks: Tasks,
+    err: Stderr, take stop: Receiver[u64]) -> Result[(), Error] waits {
+    let limits = config.limits
+    if limits.pack_bytes == 0 || limits.catalog_bytes == 0 || limits.queue == 0 ||
+        limits.server_bytes == 0 || limits.connection_state_bytes == 0 ||
+        config.retention.collect_ms == 0 || config.retention.object_ms == 0 ||
+        config.auth.read_token == None && config.auth.write_token == None && !oidc_configured(
+        config.auth) || list.len(config.builders) == 0 {
+        return Error(Configuration)
+    }
+    if let Some(token) = config.auth.read_token {
+        if config.auth.write_token == Some(token) {
+            return Error(Configuration)
+        }
+    }
+    let mut builders: List[(String, Bytes)] = list.new()
+    let mut ids: std.set.Set[String] = std.set.new()
+    for key in config.builders {
+        if ed25519.weak_point(key) {
+            return Error(Configuration)
+        }
+        let id = hpack.builder_id(key)
+        if !std.set.insert(mut ids, clone(id)) {
+            return Error(Configuration)
+        }
+        list.push(mut builders, (take id, clone(key)))
+    }
+    let storage = depot.open(take db, take objects, config.retention, random, clock) ?=> Store
+    let (send_requests, receive_requests): (Sender[depot.Request], Receiver[depot.Request]) =
+        channel.new(limits.queue)
+    let state = State(auth: clone(config.auth), builders: take builders, output: take send_requests,
+        clock, limits: clone(limits))
+    let mut http: std.http.Config = clone(config.http)
+    http.refuse_max = 0
+    http.body_max = order.max(limits.pack_bytes, limits.catalog_bytes)
+    let job = Server(ingress: TlsListeners(take listeners, std.https.terminator(take tls)), clock,
+        tasks, err, http: take http, routes: make_routes()?, state: take state,
+        connection_state_bytes: limits.connection_state_bytes, stop: take stop)
+    let child = task.spawn(tasks, bytes limits.server_bytes, take job, serve_http)
+    depot.run(take storage, take receive_requests, err)
+    task.join(take child) ?=> |_| Child
+}

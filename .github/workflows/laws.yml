@@ -1,0 +1,41 @@
+name: Package laws
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  released-toolchain:
+    uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@main
+    with:
+      package-allow: '{"." : "Args,Dir,Net,Clock,Random,Tasks,Stderr,Process,Secret"}'
+
+  laws:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        backend: [cranelift, llvm]
+    env:
+      HIRSEL_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Hirsel
+        env:
+          HIRSEL_VERSION: v0.4.2-pre
+          HIRSEL_INSTALL_DIR: ${{ runner.temp }}/hirsel
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsSL https://hirsel.ai/install.sh -o "$RUNNER_TEMP/install-hirsel.sh"
+          sh "$RUNNER_TEMP/install-hirsel.sh" --no-modify-path
+          printf '%s\n' "$HIRSEL_INSTALL_DIR/bin" >> "$GITHUB_PATH"
+          printf 'HIRSEL_HOME=%s\n' "$HIRSEL_INSTALL_DIR" >> "$GITHUB_ENV"
+      - name: Run package laws
+        run: hirsel test . --locked --rerun --test-timeout 300 -j 2 --backend ${{ matrix.backend }}
+      - name: Run the compiler depot proof
+        if: matrix.backend == 'cranelift'
+        run: python3 tests/cross-client.py

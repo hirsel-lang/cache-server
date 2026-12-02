@@ -1,0 +1,13 @@
+// Entry point compiled only by the cross-client proof.
+pub fn cross_server(net: Net, c: Clock, random: Random, tasks: Tasks, out: Stdout, input: Stdin) ->
+    Result[(), Exit] waits {
+    let harness = start_site(net, c, random, tasks)
+    let mut roots = string.new()
+    std.base64.encode_url(mut roots, harness.site.roots, false)
+    let port = harness.site.address.port
+    stdout.write(out, "\(port) \(roots)\n") ?=> |_| Exit(status: 74)
+    let mut scratch: Bytes = list.with_capacity(1)
+    let _ = stdin.read(input, mut scratch, Never)
+    let _ = finish_site(take harness)
+    Ok(())
+}

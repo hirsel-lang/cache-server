@@ -1,0 +1,484 @@
+pub type Policy: shareable + send {
+    max_bytes: u64,
+    catalog_budget: u64,
+    catalog_ttl_ms: u64,
+    orphan_grace_ms: u64,
+    collect_ms: u64,
+    object_ms: u64,
+}
+
+type PackState: codec + key = Staging | Ready | Retired
+
+type Pack: codec + send {
+    owner: String,
+    object: String,
+    size: u64,
+    index: u64,
+    references: u64,
+    unlisted_ms: u64,
+    state: PackState,
+}
+
+type Catalog: codec + send {
+    digest: String,
+    saved_ms: u64,
+    body: Bytes,
+    entries: List[hpack.Listing],
+}
+
+pub type Condition: send = Absent | Match(Bytes)
+
+pub type Target: send = PackPath(String) | CatalogPath(String, String)
+
+pub type Query: send =
+    Read(Target, bool, std.object.Want, Option[Bytes], Option[Bytes])
+    | Upload(Target, Condition, String, hpack.Verified, Bytes)
+
+pub type Answer: send {
+    status: u16,
+    size: u64,
+    range: Option[(u64, u64)],
+    tag: Option[String],
+    body: Bytes,
+}
+
+pub type Request: send {
+    query: Query,
+    deadline: u64,
+    result: Sender[Answer],
+}
+
+type Tables: shareable + send {
+    packs: store.Table[String, Pack],
+    catalogs: store.Table[String, Catalog],
+    admitted: store.Cell[u64],
+}
+
+pub opaque type Depot {
+    db: store.Db,
+    tables: Tables,
+    objects: std.object.Client,
+    policy: Policy,
+    random: Random,
+    clock: Clock,
+}
+
+type Error: send = Storage | ConditionFailed | InvalidListing | Quota
+
+fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
+    let packs: store.TableDecl[String, Pack] = store.declare_table(mut d, "packs",
+        std.codec.key_string(), std.codec.of())?
+    let catalogs: store.TableDecl[String, Catalog] = store.declare_table(mut d, "catalogs",
+        std.codec.key_string(), std.codec.of())?
+    let admitted: store.Cell[u64] = store.declare_cell(mut d, "admitted_bytes", std.codec.of())?
+    Ok(Tables(packs: store.finish(mut d, take packs)?, catalogs: store.finish(mut d,
+        take catalogs)?, admitted: take admitted))
+}
+
+pub fn open(take db: store.Db, take objects: std.object.Client, policy: Policy, random: Random,
+    clock: Clock) -> Result[Depot, store.Error] waits {
+    let mut owned = take db
+    let mode: store.Mode = if store.version(store.snapshot(owned)) == 0 {
+        Migrate
+    } else {
+        Open
+    }
+    let mut declaration = store.declare(owned, mode)?
+    let tables = schema(mut declaration)?
+    let ticket = store.seal(mut owned, take declaration)?
+    store.durable(mut owned, ticket)?
+    Ok(Depot(db: take owned, tables: take tables, objects: take objects, policy: clone(policy),
+        random, clock))
+}
+
+fn settle[R](mut db: store.Db, take result: Result[store.Outcome[R, Error], store.Error]) -> Result[
+    R, Error] waits {
+    match take result {
+        Ok(Committed(take done)) => {
+            store.durable(mut db, done.ticket) ?=> |_| Storage
+            let store.Done(value: take value, ..) = take done
+            Ok(take value)
+        },
+        Ok(Aborted(store.Undone(value: take value, ..))) => Error(take value),
+        _ => Error(Storage),
+    }
+}
+
+fn catalog_key(builder: String, scope: String) -> String {
+    "\(builder)/\(scope)"
+}
+
+fn tagged(digest: String) -> String {
+    "\"\(digest)\""
+}
+
+fn matches(value: Bytes, tag: String, weak: bool) -> bool {
+    let Some(text) = string.view_utf8(value) else {
+        return false
+    }
+    if text == "*" {
+        return true
+    }
+    let mut remaining = text
+    while let Some((before, after)) = std.string.split_once(remaining, ",") {
+        let trimmed = std.string.trim(before)
+        if trimmed == tag || (weak && trimmed == "W/\(tag)") {
+            return true
+        }
+        remaining = after
+    }
+    let trimmed = std.string.trim(remaining)
+    trimmed == tag || (weak && trimmed == "W/\(tag)")
+}
+
+fn holds(condition: Condition, current: Option[Catalog]) -> bool {
+    match condition {
+        Absent => match current {
+            None => true,
+            Some(_) => false
+        },
+        Match(value) => {
+            let Some(row) = view current else {
+                return false
+            }
+            matches(value, tagged(row.digest), false)
+        },
+    }
+}
+
+fn reference(mut tx: store.Tx, t: Tables, listing: hpack.Listing, builder: String, at_ms: u64,
+    increment: bool) -> Result[(), Error] {
+    let Some(take original) = store.fetch(tx, t.packs, listing.name) ?=> |_| Storage else {
+        return Error(InvalidListing)
+    }
+    let mut found = take original
+    if found.owner != builder || found.state != Ready || found.size != listing.size ||
+        found.index != listing.index {
+        return Error(InvalidListing)
+    }
+    if increment {
+        let Some(count) = int.checked_add(found.references, 1u64) else {
+            return Error(Quota)
+        }
+        found.references = count
+    } else {
+        assert(found.references > 0)
+        found.references -= 1
+        if found.references == 0 {
+            found.unlisted_ms = at_ms
+        }
+    }
+    store.put(mut tx, t.packs, listing.name, found) ?=> |_| Storage
+    Ok(())
+}
+
+fn replace_catalog(mut tx: store.Tx, t: Tables, key: String, builder: String,
+    precondition: Condition, row: Catalog) -> Result[(), Error] {
+    let existing = store.fetch(tx, t.catalogs, key) ?=> |_| Storage
+    if !holds(precondition, existing) {
+        return Error(ConditionFailed)
+    }
+    if let Some(old) = existing {
+        for entry in old.entries {
+            reference(mut tx, t, entry, builder, row.saved_ms, false)?
+        }
+    }
+    for entry in row.entries {
+        reference(mut tx, t, entry, builder, row.saved_ms, true)?
+    }
+    store.put(mut tx, t.catalogs, key, row) ?=> |_| Storage
+    Ok(())
+}
+
+fn admitted_bytes(tx: store.Tx, t: Tables) -> Result[u64, Error] {
+    Ok(match store.cell_fetch(tx, t.admitted) ?=> |_| Storage {
+        Some(value) => value,
+        None => 0u64,
+    })
+}
+
+fn reserve(mut tx: store.Tx, t: Tables, key: String, incoming: Pack, ceiling: u64) -> Result[(),
+    Error] {
+    if let Some(current) = store.fetch(tx, t.packs, key) ?=> |_| Storage {
+        if current.state == Ready {
+            return Error(ConditionFailed)
+        }
+        return Error(Storage)
+    }
+    let total = admitted_bytes(tx, t)?
+    if incoming.size > ceiling || total > ceiling - incoming.size {
+        return Error(Quota)
+    }
+    store.cell_set(mut tx, t.admitted, total + incoming.size) ?=> |_| Storage
+    store.put(mut tx, t.packs, key, incoming) ?=> |_| Storage
+    Ok(())
+}
+
+fn put_pack(mut d: Depot, path: String, builder: String, verified: hpack.Verified, take body: Bytes,
+    at_ms: u64, budget_ms: u64) -> Result[Answer, Error] waits {
+    if verified.digest != path {
+        return Error(InvalidListing)
+    }
+    let mut entropy: Bytes = list.with_capacity(32)
+    host.random(d.random, mut entropy)
+    let id = hpack.digest(entropy)
+    let pending = Pack(owner: clone(builder), object: "packs/\(id)", size: list.len(body),
+        index: verified.index, references: 0, unlisted_ms: at_ms, state: Staging)
+    let started = store.run(mut d.db, None, (store.copy_env(d.tables), clone(path), clone(pending),
+        d.policy.max_bytes), fn(mut tx: store.Tx, input: (Tables, String, Pack, u64)) -> Result[(),
+        Error] {
+        reserve(mut tx, input.0, input.1, input.2, input.3)
+    })
+    settle(mut d.db, take started)?
+    let until = std.object.deadline_after_ms(d.objects, budget_ms)
+    let (applied, _) = std.object.store_if(mut d.objects, pending.object, Absent, take body, until)
+    if let Ok(Applied(_)) = applied {} else {
+        return Error(Storage)
+    }
+    let mut ready = take pending
+    ready.state = Ready
+    let committed = store.run(mut d.db, None, (store.copy_env(d.tables), clone(path), take ready),
+        fn(mut tx: store.Tx, input: (Tables, String, Pack)) -> Result[(), Error] {
+        store.put(mut tx, input.0 .packs, input.1, input.2) ?=> |_| Storage
+        Ok(())
+    })
+    settle(mut d.db, take committed)?
+    Ok(Answer(status: 201, size: 0, range: None, tag: Some(tagged(path)), body: list.new()))
+}
+
+pub fn empty(status: u16) -> Answer {
+    Answer(status, size: 0, range: None, tag: None, body: list.new())
+}
+
+fn read_answer(size: u64, digest: String, head: bool, want: std.object.Want, unchanged: Option[
+    Bytes], if_range: Option[Bytes]) -> Answer {
+    let tag = tagged(digest)
+    if let Some(value) = unchanged {
+        if matches(value, tag, true) {
+            return Answer(status: 304, size: 0, range: None, tag: Some(take tag), body: list.new())
+        }
+    }
+    if head || want == Whole || (if_range != None && if_range != Some(clone(string.as_bytes(
+        tag)))) {
+        return Answer(status: 200, size, range: None, tag: Some(take tag), body: list.new())
+    }
+    let span = std.object.range_span(want, size)
+    Answer(status: if span == None {
+        416u16
+    } else {
+        206u16
+    }, size, range: span, tag: Some(take tag), body: list.new())
+}
+
+fn span_or_full(range: Option[(u64, u64)], size: u64) -> (u64, u64) noalloc {
+    match range {
+        Some(span) => span,
+        None => (0u64, size),
+    }
+}
+
+fn read(mut d: Depot, target: Target, head: bool, want: std.object.Want, unchanged: Option[Bytes],
+    if_range: Option[Bytes], budget_ms: u64) -> Result[Answer, Error] waits {
+    let reader = store.reader(d.db, 0) ?=> |_| Storage
+    let snap = store.snapshot(d.db)
+    match target {
+        PackPath(name) => {
+            let Some(pack) = store.get(reader, snap, d.tables.packs, name) ?=> |_| Storage else {
+                return Ok(empty(404))
+            }
+            if pack.state != Ready {
+                return Ok(empty(404))
+            }
+            let mut answer = read_answer(pack.size, name, head, want, unchanged, if_range)
+            if head || answer.status == 304 || answer.status == 416 {
+                return Ok(take answer)
+            }
+            let (lo, end) = span_or_full(answer.range, pack.size)
+            let mut body: Bytes = list.new()
+            list.try_reserve(mut body, end - lo) ?=> |_| Storage
+            let until = std.object.deadline_after_ms(d.objects, budget_ms)
+            let (fetched, take data) = if answer.range == None {
+                std.object.fetch(mut d.objects, pack.object, take body, until)
+            } else {
+                std.object.fetch_range(mut d.objects, pack.object, lo, end, take body, until)
+            }
+            let _ = fetched ?=> |_| Storage
+            if list.len(data) != end - lo {
+                return Error(Storage)
+            }
+            answer.body = take data
+            Ok(take answer)
+        },
+        CatalogPath(builder, scope) => {
+            let Some(row) = store.get(reader, snap, d.tables.catalogs, catalog_key(builder,
+                scope)) ?=> |_| Storage else {
+                return Ok(empty(404))
+            }
+            let mut answer = read_answer(list.len(row.body), row.digest, head, want, unchanged,
+                if_range)
+            if !head && answer.status != 304 && answer.status != 416 {
+                let (lo, end) = span_or_full(answer.range, list.len(row.body))
+                answer.body = clone(list.slice(row.body, lo, end))
+            }
+            Ok(take answer)
+        },
+    }
+}
+
+fn execute(mut d: Depot, take query: Query, budget_ms: u64) -> Result[Answer, Error] waits {
+    let now = host.wall_ms(d.clock)
+    match take query {
+        Read(take target, head, want, take unchanged, take if_range) => read(mut d, target, head,
+            want, unchanged, if_range, budget_ms),
+        Upload(PackPath(take name), Absent, take builder, take verified, take body) => put_pack(
+            mut d, name, builder, verified, take body, now, budget_ms),
+        Upload(CatalogPath(take builder, take scope), take condition, _, take verified,
+            take body) => {
+            let tag = tagged(verified.digest)
+            let hpack.Verified(digest: take digest, listings: take listings, ..) = take verified
+            let row = Catalog(digest: take digest, saved_ms: now, body: take body,
+                entries: take listings)
+            let key = catalog_key(builder, scope)
+            let change = store.run(mut d.db, None, (store.copy_env(d.tables), take key,
+                take builder, take condition, take row), fn(mut tx: store.Tx, input: (Tables,
+                String, String, Condition, Catalog)) -> Result[(), Error] {
+                replace_catalog(mut tx, input.0, input.1, input.2, input.3, input.4)
+            })
+            settle(mut d.db, take change)?
+            Ok(Answer(status: 201, size: 0, range: None, tag: Some(take tag), body: list.new()))
+        },
+        _ => Error(ConditionFailed),
+    }
+}
+
+fn age(now: u64, saved: u64) -> u64 noalloc {
+    if now >= saved {
+        now - saved
+    } else {
+        0
+    }
+}
+
+fn expire(mut d: Depot, key: String, now: u64) -> Result[(), Error] waits {
+    let Some((builder, _)) = std.string.split_once(key, "/") else {
+        return Error(Storage)
+    }
+    let expired = store.run(mut d.db, None, (store.copy_env(d.tables), clone(key), string.from(
+        builder), now), fn(mut tx: store.Tx, input: (Tables, String, String, u64)) -> Result[(),
+        Error] {
+        let Some(row) = store.fetch(tx, input.0 .catalogs, input.1) ?=> |_| Storage else {
+            return Ok(())
+        }
+        for entry in row.entries {
+            reference(mut tx, input.0, entry, input.2, input.3, false)?
+        }
+        let _ = store.delete(mut tx, input.0 .catalogs, input.1) ?=> |_| Storage
+        Ok(())
+    })
+    settle(mut d.db, take expired)
+}
+
+fn reclaim(mut d: Depot, key: String, row: Pack) -> Result[(), Error] waits {
+    if row.state != Retired {
+        let mut retired: Pack = clone(row)
+        retired.state = Retired
+        let mark = store.run(mut d.db, None, (store.copy_env(d.tables), clone(key), take retired),
+            fn(mut tx: store.Tx, input: (Tables, String, Pack)) -> Result[(), Error] {
+            store.put(mut tx, input.0 .packs, input.1, input.2) ?=> |_| Storage
+            Ok(())
+        })
+        settle(mut d.db, take mark)?
+    }
+    let until = std.object.deadline_after_ms(d.objects, d.policy.object_ms)
+    match std.object.erase(mut d.objects, row.object, until) {
+        Ok(()) => (),
+        Error(NotFound) => (),
+        _ => return Error(Storage),
+    }
+    let removed = store.run(mut d.db, None, (store.copy_env(d.tables), clone(key), row.size), fn(
+        mut tx: store.Tx, input: (Tables, String, u64)) -> Result[(), Error] {
+        let total = admitted_bytes(tx, input.0)?
+        assert(total >= input.2)
+        store.cell_set(mut tx, input.0 .admitted, total - input.2) ?=> |_| Storage
+        let _ = store.delete(mut tx, input.0 .packs, input.1) ?=> |_| Storage
+        Ok(())
+    })
+    settle(mut d.db, take removed)
+}
+
+fn collect(mut d: Depot, now: u64) -> Result[(), Error] waits {
+    let reader = store.reader(d.db, 0) ?=> |_| Storage
+    let snap = store.snapshot(d.db)
+    let mut catalogs = store.scan(reader, snap, d.tables.catalogs, Unbounded,
+        Unbounded) ?=> |_| Storage
+    let mut candidates: List[(u64, String, u64)] = list.new()
+    let mut catalog_bytes = 0u64
+    while let Some((take key, take row)) = store.next(reader, mut catalogs) ?=> |_| Storage {
+        let size = list.len(row.body)
+        let Some(total) = int.checked_add(catalog_bytes, size) else {
+            return Error(Quota)
+        }
+        catalog_bytes = total
+        list.push(mut candidates, (row.saved_ms, take key, size))
+    }
+    std.list.sort(mut candidates, fn(a: (u64, String, u64), b: (u64, String, u64)) -> Order {
+        if a.0 == b.0 {
+            order.compare(a.1, b.1)
+        } else {
+            order.compare(a.0, b.0)
+        }
+    })
+    for candidate in candidates {
+        if age(now, candidate.0) < d.policy.catalog_ttl_ms && catalog_bytes <=
+            d.policy.catalog_budget {
+            break
+        }
+        expire(mut d, candidate.1, now)?
+        catalog_bytes -= candidate.2
+    }
+    let fresh = store.snapshot(d.db)
+    let mut packs = store.scan(reader, fresh, d.tables.packs, Unbounded, Unbounded) ?=> |_| Storage
+    while let Some((take key, take row)) = store.next(reader, mut packs) ?=> |_| Storage {
+        if row.state == Retired || (row.references == 0 && age(now, row.unlisted_ms) >=
+            d.policy.orphan_grace_ms) {
+            reclaim(mut d, key, row)?
+        }
+    }
+    Ok(())
+}
+
+pub fn run(take depot: Depot, take requests: Receiver[Request], err: Stderr) waits {
+    let mut d = take depot
+    let mut collect_at = std.clock.deadline_after_ms(host.mono_ns(d.clock), d.policy.collect_ms)
+    loop {
+        if host.mono_ns(d.clock) >= collect_at {
+            if let Error(_) = collect(mut d, host.wall_ms(d.clock)) {
+                let _ = stderr.write(err, "cache-server: collection failed\n")
+            }
+            collect_at = std.clock.deadline_after_ms(host.mono_ns(d.clock), d.policy.collect_ms)
+        }
+        match channel.receive_until(requests, At(d.clock, collect_at)) {
+            Ok(take request) => {
+                let Request(query: take query, deadline, result: take result) = take request
+                let now = host.mono_ns(d.clock)
+                let answer = if now >= deadline {
+                    empty(504)
+                } else {
+                    let budget_ms = order.min(d.policy.object_ms, (deadline - now) / 1000000)
+                    match execute(mut d, take query, budget_ms) {
+                        Ok(take answer) => take answer,
+                        Error(ConditionFailed) => empty(412),
+                        Error(InvalidListing) => empty(422),
+                        Error(Quota) => empty(507),
+                        Error(Storage) => empty(503),
+                    }
+                }
+                let _ = channel.send(result, take answer)
+            },
+            Error(Empty) => (),
+            Error(_) => break,
+        }
+    }
+    let Depot(db: take db, ..) = take d
+    let _ = store.close(take db)
+}
