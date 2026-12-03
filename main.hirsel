@@ -194,9 +194,12 @@ fn serve(cfg: Settings, directory: Dir, net: Net, clock: Clock, random: Random, 
     err: Stderr, tls_key: Secret, object_key: Secret, read_token: Secret, write_token: Secret,
     take signal: Receiver[()]) -> Result[(), Exit] waits {
     let invalid = Exit(status: 64)
-    if cfg.connections == 0 || cfg.bucket_prefix == "" || cfg.object_ms == 0 || cfg.lanes < 2 ||
-        cfg.lane_bytes == 0 || cfg.config_bytes == 0 || cfg.store_share == 0 ||
-        !std.string.starts_with(cfg.bucket_endpoint, "https://") {
+    let Some(handler_total) = int.checked_mul(cfg.connections, cfg.handler_bytes) else {
+        return Error(invalid)
+    }
+    if cfg.connections == 0 || cfg.server_bytes < handler_total || cfg.bucket_prefix == "" ||
+        cfg.object_ms == 0 || cfg.lanes < 2 || cfg.lane_bytes == 0 || cfg.config_bytes == 0 ||
+        cfg.store_share == 0 || !std.string.starts_with(cfg.bucket_endpoint, "https://") {
         return Error(invalid)
     }
     let address = std.net.parse_addr(cfg.listen) ?=> |_| invalid

@@ -111,12 +111,13 @@ type SiteSettings: send {
     retention: depot.Policy,
     oidc: Option[authority.KeyFile],
     testers: List[Bytes],
+    server_bytes: u64,
 }
 
 fn site_defaults(clock: Clock) -> SiteSettings {
     SiteSettings(clock, retention: depot.Policy(max_bytes: 1048576, catalog_budget: 65536,
         catalog_ttl_ms: 60000, orphan_grace_ms: 400, collect_ms: 50, object_ms: 5000), oidc: None,
-        testers: [binary(TESTER_KEY)])
+        testers: [binary(TESTER_KEY)], server_bytes: 134217728)
 }
 
 const PACK_RANDOM_SEED: u64 = 4305
@@ -175,7 +176,8 @@ fn serve(take job: Job) -> Result[(), place.Error] waits {
     let config = place.Config(auth: take policy, builders: [binary(PUBLIC_KEY)],
         trusted_testers: clone(settings.testers), http: take http, limits: place.Limits(
         pack_bytes: 65536, catalog_bytes: 32768, queue: 8, upload_bytes: 524288,
-        server_bytes: 134217728, connection_state_bytes: 1048576), retention: settings.retention)
+        server_bytes: settings.server_bytes, connection_state_bytes: 1048576),
+        retention: settings.retention)
     let (silent, _) = provide.stderr(bytes 0, None)
     place.serve(take listeners, take tls, take opened, take objects, take config, settings.clock,
         provide.random(PACK_RANDOM_SEED), tasks, silent, take stop)
@@ -690,6 +692,19 @@ fn rejects_role_key_reuse(net: Net, clock: Clock, random: Random, tasks: Tasks) 
     match take result {
         Error(Configuration) => Ok(()),
         _ => Error("the Depot started with the same key in both roles"),
+    }
+}
+
+@test
+fn rejects_undersized_server_bytes(net: Net, clock: Clock, random: Random, tasks: Tasks) -> Result[
+    (), String] waits {
+    let mut limits = site_defaults(clock)
+    limits.server_bytes = 8 * 8388608 - 1
+    let harness = start_site_with(net, clock, random, tasks, s3.bucket.spec(123), take limits)
+    let (take result, _) = finish(take harness)
+    match take result {
+        Error(Configuration) => Ok(()),
+        _ => Error("the Depot started with server_bytes < connections * handler_bytes"),
     }
 }
 

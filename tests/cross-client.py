@@ -43,7 +43,7 @@ def launch(scratch):
     for name in ("fixtures.hirsel", "laws.hirsel", "cross-server.hirsel"):
         shutil.copy(ROOT / "tests" / name, package)
     manifest = f'''pkg_v1.Package(
-        name: "{PACKAGE}", version: "1.0.0", min_hirsel: "0.4.5", charge: ChargeV1,
+        name: "{PACKAGE}", version: "1.0.1", min_hirsel: "0.4.5", charge: ChargeV1,
         sources: [("hpack.hirsel", "hpack"), ("authority.hirsel", "authority"),
             ("depot.hirsel", "depot"), ("place.hirsel", "place"), ("fixtures.hirsel", "laws"),
             ("laws.hirsel", "laws"), ("cross-server.hirsel", "laws")],
@@ -51,9 +51,9 @@ def launch(scratch):
         dependencies: [("std", Toolchain(package: "std", major: 1, authority: [])),
             ("store", Toolchain(package: "store", major: 1, authority: [])),
         ("s3", Published(package: "hirsel.ai/s3", major: 1,
-            root: "sha256:4d56ab6b0314f041cb9911078f6f592d4abc9fe9dbfa0286ce38fd9a95d44e40",
+            root: "sha256:d28143523c578e613d1db7f6815b1108861d7dec119a9806fd61cb231569487e",
             locator: Git(url: "https://github.com/hirsel-lang/s3",
-                rev: "29683731bcc925a28f55e36542bc3dbcfaf2645a", reference: None, dir: None),
+                rev: "3bb11c00c7bffabc5771460741bb9e8ab2154ae5", reference: None, dir: None),
             authority: [Net, Clock, Random, Tasks, Secret, Cred])),],
         build: Some(Build(root_limit: Some(1073741824))),
     )

@@ -66,7 +66,18 @@ Set `oidc` to null to disable it.
 
 Set the admission limits `config_bytes`, `pack_bytes`, `catalog_bytes`,
 `ledger_bytes`, `handler_bytes`, `connections`, `queue`, `upload_bytes`,
-`connection_state_bytes` and `server_bytes` for the deployment. `lanes` caps
+`connection_state_bytes` and `server_bytes` for the deployment.
+`server_bytes` must satisfy `server_bytes >= connections * handler_bytes`
+(checked at startup) and should include headroom above
+`connections * handler_bytes` for per-connection framing buffers,
+`connection_state_bytes`, active pack streams, and HTTP supervisor overhead;
+otherwise concurrent connections exhaust `server_bytes` and close during the
+TLS handshake. For example, serving 24 concurrent ranged pack fetches within
+`build.root_limit = 1073741824` (1 GiB) and `MemoryMax=2G` uses
+`connections: 24`, `handler_bytes: 20971520` (20 MiB),
+`server_bytes: 536870912` (512 MiB, 32 MiB above `24 * 20 MiB`),
+`pack_bytes: 16777216`, `upload_bytes: 67108864`, `store_share: 134217728`,
+and `ledger_bytes: 2147483648`. `lanes` caps
 concurrent pack transfers and deletions and must be at least two. The Depot
 streams pack reads in chunks of up to 8 KiB and closes the HTTP connection
 after the body. It admits one upload per

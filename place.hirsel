@@ -371,12 +371,16 @@ pub fn serve(take listeners: List[Listener], take tls: std.https.Server, take db
     let limits = config.limits
     let largest = order.max(limits.pack_bytes, limits.catalog_bytes)
     let lanes = list.len(objects)
+    let conns = order.min(config.http.http_max, config.http.sockets_max)
+    let Some(handler_total) = int.checked_mul(conns, config.http.handler_bytes) else {
+        return Error(Configuration)
+    }
     if limits.pack_bytes == 0 || limits.catalog_bytes == 0 || limits.queue == 0 ||
-        limits.server_bytes == 0 || limits.connection_state_bytes == 0 || lanes < 2 ||
-        limits.upload_bytes < largest || config.retention.collect_ms == 0 ||
-        config.retention.object_ms == 0 || config.auth.read_token == None &&
-        config.auth.write_token == None && !oidc_configured(config.auth) || (list.len(
-        config.builders) == 0 && list.len(config.trusted_testers) == 0) {
+        limits.server_bytes == 0 || limits.server_bytes < handler_total ||
+        limits.connection_state_bytes == 0 || lanes < 2 || limits.upload_bytes < largest ||
+        config.retention.collect_ms == 0 || config.retention.object_ms == 0 ||
+        config.auth.read_token == None && config.auth.write_token == None && !oidc_configured(
+        config.auth) || (list.len(config.builders) == 0 && list.len(config.trusted_testers) == 0) {
         return Error(Configuration)
     }
     if let Some(token) = config.auth.read_token {
