@@ -43,7 +43,7 @@ def launch(scratch):
     for name in ("fixtures.hirsel", "laws.hirsel", "cross-server.hirsel"):
         shutil.copy(ROOT / "tests" / name, package)
     manifest = f'''pkg_v1.Package(
-        name: "{PACKAGE}", version: "1.0.1", min_hirsel: "0.4.5", charge: ChargeV1,
+        name: "{PACKAGE}", version: "1.0.1", min_hirsel: "0.4.4", charge: ChargeV1,
         sources: [("hpack.hirsel", "hpack"), ("authority.hirsel", "authority"),
             ("depot.hirsel", "depot"), ("place.hirsel", "place"), ("fixtures.hirsel", "laws"),
             ("laws.hirsel", "laws"), ("cross-server.hirsel", "laws")],
@@ -51,9 +51,9 @@ def launch(scratch):
         dependencies: [("std", Toolchain(package: "std", major: 1, authority: [])),
             ("store", Toolchain(package: "store", major: 1, authority: [])),
         ("s3", Published(package: "hirsel.ai/s3", major: 1,
-            root: "sha256:d28143523c578e613d1db7f6815b1108861d7dec119a9806fd61cb231569487e",
+            root: "sha256:54f3929a4170d1c1dcb5749d110c2343ceb7b1189b69d2d53e17ab8a746114bb",
             locator: Git(url: "https://github.com/hirsel-lang/s3",
-                rev: "3bb11c00c7bffabc5771460741bb9e8ab2154ae5", reference: None, dir: None),
+                rev: "59a7c1f005c4bcdaf5fadbb92f42155e7f770459", reference: None, dir: None),
             authority: [Net, Clock, Random, Tasks, Secret, Cred])),],
         build: Some(Build(root_limit: Some(1073741824))),
     )
@@ -128,8 +128,8 @@ def remote_config(slot, base, public, key=None):
     trusted = f'["{public}"]' if key is None else "[]"
     signer = "None" if key is None else f"Some({json.dumps(str(key))})"
     config.joinpath("config.hcfg").write_text(
-        f'user_v1.Config(contexts: [], routes: [], cache: Some(Remote(url: "{base}", '
-        f'trusted: {trusted}, trusted_checkers: [], signing_key: {signer}, settings: Some(RemoteSettings('
+        f'user_v1.Config(routes: [], cache: Some(Remote(url: "{base}", '
+        f'trusted: {trusted}, trusted_checkers: [], trusted_testers: [], signing_key: {signer}, settings: Some(RemoteSettings('
         'record_bytes: Some(16777216), blob_bytes: Some(268435456), work_bytes: Some(1073741824), drain_s: Some(30))))))\n'
     )
 
@@ -159,7 +159,7 @@ def prove(scratch, port, pem):
     app = scratch / "app"
     app.mkdir()
     app.joinpath("hirsel.hcfg").write_text(
-        'pkg_v1.Package(name: "local/depot_probe", version: "1.0.0", min_hirsel: "0.4.5", '
+        'pkg_v1.Package(name: "local/depot_probe", version: "1.0.0", min_hirsel: "0.4.4", '
         'charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: '
         '[("std", Toolchain(package: "std", major: 1, authority: []))])\n'
     )

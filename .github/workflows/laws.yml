@@ -25,15 +25,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Install Hirsel
-        env:
-          HIRSEL_VERSION: v0.4.2-pre
-          HIRSEL_INSTALL_DIR: ${{ runner.temp }}/hirsel
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@c0d19bc1976d1e777f43f163c7fe201866ac9b8c # v0.4.4-pre
+      - name: Check formatting, package and authority
         run: |
-          curl --proto '=https' --tlsv1.2 -fsSL https://hirsel.ai/install.sh -o "$RUNNER_TEMP/install-hirsel.sh"
-          sh "$RUNNER_TEMP/install-hirsel.sh" --no-modify-path
-          printf '%s\n' "$HIRSEL_INSTALL_DIR/bin" >> "$GITHUB_PATH"
-          printf 'HIRSEL_HOME=%s\n' "$HIRSEL_INSTALL_DIR" >> "$GITHUB_ENV"
+          hirsel fetch . --locked
+          hirsel fmt --check .
+          hirsel check . --frozen
+          hirsel audit . --frozen
       - name: Run package laws
         run: hirsel test . --locked --rerun --test-timeout 300 -j 2 --backend ${{ matrix.backend }}
       - name: Run the compiler depot proof

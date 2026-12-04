@@ -1,7 +1,7 @@
 pkg_v1.Package(
     name: "github.com/hirsel-lang/cache_server",
     version: "1.0.1",
-    min_hirsel: "0.4.5",
+    min_hirsel: "0.4.4",
     description: Some("Signed .hpack artifact depot Place for Hirsel."),
     charge: ChargeV1,
     sources: [("hpack.hirsel", "hpack"), ("authority.hirsel", "authority"), ("depot.hirsel", "depot"), ("place.hirsel", "place"), ("main.hirsel", "main")],
@@ -13,9 +13,9 @@ pkg_v1.Package(
             Net(Tls("cache.test 0-65535 Roots=sha256:53906a94010232965ca60d2a9d442f91dd1e70eab302bc5099f527e0db425d85"))], runs: [])),
     dependencies: [
         ("s3", Published(package: "hirsel.ai/s3", major: 1,
-            root: "sha256:d28143523c578e613d1db7f6815b1108861d7dec119a9806fd61cb231569487e",
+            root: "sha256:54f3929a4170d1c1dcb5749d110c2343ceb7b1189b69d2d53e17ab8a746114bb",
             locator: Git(url: "https://github.com/hirsel-lang/s3",
-                rev: "3bb11c00c7bffabc5771460741bb9e8ab2154ae5", reference: None, dir: None),
+                rev: "59a7c1f005c4bcdaf5fadbb92f42155e7f770459", reference: None, dir: None),
             authority: [Net, Clock, Random, Tasks, Secret, Cred])),
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("runner", Toolchain(package: "runner", major: 1, authority: [])),

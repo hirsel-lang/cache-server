@@ -406,8 +406,8 @@ pub fn serve(take listeners: List[Listener], take tls: std.https.Server, take db
     if http.heartbeat_ms == 0 {
         http.heartbeat_ms = http.write_ms
     }
-    let job = Server(ingress: TlsListeners(take listeners, std.https.terminator(take tls)), clock,
-        tasks, err, http: take http, routes: make_routes()?, state: take state,
+    let job = Server(ingress: TlsListeners(take listeners, std.https.terminator(take tls), None),
+        clock, tasks, err, http: take http, routes: make_routes()?, state: take state,
         connection_state_bytes: limits.connection_state_bytes, stop: take stop,
         shutdown: take shutdown)
     let refresh = authority.start_refresh(config.auth, tasks, clock, err)
