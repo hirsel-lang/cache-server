@@ -1,39 +1,22 @@
 name: Package laws
-
 on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    - cron: '30 0 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-jobs:
-  released-toolchain:
-    uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@main
-    with:
-      package-allow: '{"." : "Dir,Net,Clock,Random,Stderr,Process,Tasks,Args,Secret,Cred"}'
+concurrency:
+  group: laws-${{ github.ref }}
+  cancel-in-progress: true
 
+jobs:
   laws:
-    runs-on: ubuntu-24.04
-    strategy:
-      matrix:
-        backend: [cranelift, llvm]
-    env:
-      HIRSEL_JOBS: "2"
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@c0d19bc1976d1e777f43f163c7fe201866ac9b8c # v0.4.4-pre
-      - name: Check formatting, package and authority
-        run: |
-          hirsel fetch . --locked
-          hirsel fmt --check .
-          hirsel check . --frozen
-          hirsel audit . --frozen
-      - name: Run package laws
-        run: hirsel test . --locked --rerun --test-timeout 300 -j 2 --backend ${{ matrix.backend }}
-      - name: Run the compiler depot proof
-        if: matrix.backend == 'cranelift'
-        run: python3 tests/cross-client.py
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@c80739d56db14466115377517ea348059ed8fb93
+    with:
+      allow: '{".":"Dir,Net,Clock,Random,Stderr,Process,Tasks,Args,Secret,Cred"}'
+      checks: python3 tests/cross-client.py
