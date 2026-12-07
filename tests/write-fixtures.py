@@ -43,15 +43,26 @@ def checksum(body):
     return u64(XXH3(body, len(body)))
 
 
-def pack(rows, *, signer=KEY, bad_signature=False, bad_offset=False):
-    head = b"HIRSELPK" + struct.pack("<IIII", 1, 0, 4, 0)
+ED25519, ML_DSA_87 = 2, 3
+V2 = b"hirsel.pack.v2\0"
+
+
+def u32(n):
+    return struct.pack("<I", n)
+
+
+def padded(body):
+    return body + bytes(-len(body) % 8)
+
+
+def index_rows(rows, bad_offset=False):
     payload = bytearray()
     index, hashes = bytearray(), bytearray()
     bits = min(16, max(0, len(rows).bit_length() - 3))
     fan = [0] * (1 << bits)
     for name, kind, data in sorted(rows):
         offset = 2**64 - 8 if bad_offset else 24 + len(payload)
-        payload += data + bytes(-len(data) % 8)
+        payload += padded(data)
         index += struct.pack("<BBHI32sQII", kind, 0, 0, 0, name, offset, len(data), len(data))
         index += checksum(data)
         hashes += digest(data)
@@ -59,16 +70,45 @@ def pack(rows, *, signer=KEY, bad_signature=False, bad_offset=False):
     count = 0
     for n in fan:
         count += n
-        index += struct.pack("<I", count)
+        index += u32(count)
     index += bytes(32) + hashes
-    start = 24 + len(payload)
-    fields = struct.pack("<QIIII", start, len(rows), 1, bits, 0)
+    fields = struct.pack("<QIIII", 24 + len(payload), len(rows), 1, bits, 0)
+    return bytes(payload), bytes(index), fields
+
+
+def auth_section(entries):
+    auth = u32(len(entries)) + bytes(4)
+    for algorithm, key_id, signature in entries:
+        auth += bytes([algorithm]) + bytes(7) + key_id + u32(len(signature)) + bytes(4)
+        auth += padded(signature)
+    return auth
+
+
+def pack(rows, *, signer=KEY, bad_signature=False, bad_offset=False, authenticators=None,
+         message=V2):
+    """A FORMAT 2 signed pack: HEAD payload* ROWS FANO ORIG HASH AUTH TAIL."""
+    head = b"HIRSELPK" + struct.pack("<IIII", 2, 0, 5, 0)
+    payload, index, fields = index_rows(rows, bad_offset)
     root = digest(head + index + fields)
-    signature = signer.sign(b"hirsel.pack.v1\0" + root)
+    signature = signer.sign(message + root)
     if bad_signature:
         signature = bytes([signature[0] ^ 1]) + signature[1:]
+    entries = [(ED25519, public(signer), signature)]
+    if authenticators is not None:
+        entries = authenticators(root, entries)
+    auth = auth_section(entries)
+    sealed = index + auth + fields + root
+    return head + payload + sealed + checksum(head + sealed) + b"HPACKEND", 24 + len(payload)
+
+
+def legacy_pack(rows, *, signer=KEY):
+    """The retired FORMAT 1 layout, with its fixed Ed25519 seal in the tail."""
+    head = b"HIRSELPK" + struct.pack("<IIII", 1, 0, 4, 0)
+    payload, index, fields = index_rows(rows)
+    root = digest(head + index + fields)
+    signature = signer.sign(b"hirsel.pack.v1\0" + root)
     tail = fields + root + bytes([2]) + bytes(7) + signature
-    return head + payload + index + tail + checksum(head + index + tail) + b"HPACKEND", start
+    return head + payload + index + tail + checksum(head + index + tail) + b"HPACKEND"
 
 
 def base64url(body):
@@ -111,17 +151,46 @@ def jwt(*, alg="EdDSA", kid="fixture", signer=KEY, **overrides):
     return (msg + "." + base64url(signature)).encode()
 
 
+def pull_request(number):
+    ref = f"refs/pull/{number}/merge"
+    return jwt(ref=ref, event_name="pull_request",
+               workflow_ref=f"owner/repo/.github/workflows/build.yml@{ref}")
+
+
 def binary(name, data):
     return f'const {name}: String = "{base64url(data)}"\n'
+
+
+def text(body):
+    return u64(len(body)) + body
+
+
+# The compiler's schema 3 verdict record in its fixed encoding: enum variants
+# are u32 indexes, strings and collections u64-counted, options a u8 tag.
+SENTINEL, EPHEMERAL = 2, 1
+
+
+def verdict_record(key, tier, evidence, *, builder, tester, tool=False):
+    if tool:
+        domain = u32(1) + text(b"tlc") + u32(1)
+        outcome = u32(1) + u64(12) + u64(30) + u32(4) + u64(1) + text(b"deadlock") + u64(0)
+    else:
+        domain = u32(0) + text(b"x86_64-unknown-linux-gnu") + bytes(range(32))
+        outcome = u32(0)
+    basis = u64(1) + builder + u64(1) + digest(b"checker") + u64(1) + tester
+    blob = digest(evidence) + u64(len(evidence))
+    return (u32(3) + key + digest(b"config") + domain + u32(tier) + u64(0) + basis + outcome
+            + u64(1234) + blob * 4)
 
 
 def main():
     domain = b"hirsel.builder-key.v1"
     builder = framed(domain, PUBLIC)
     tester = framed(domain, public(TESTER))
-    scope_inputs = (struct.pack("<I", 50), bytes(range(32)), b"x86_64-unknown-linux-gnu")
-    build_scope = framed(b"hirsel.depot-scope.v1", *scope_inputs)
-    verdict_scope = framed(b"hirsel.depot-verdict-scope.v1", *scope_inputs)
+    # Catalog scopes are opaque to the Depot; these follow the compiler's v2 form.
+    host = b"host:x86_64-unknown-linux-gnu:" + bytes(range(32)).hex().encode()
+    build_scope = framed(b"hirsel.depot-scope.v2", u32(3), host, b"m/")
+    verdict_scope = framed(b"hirsel.depot-verdict-scope.v2", u32(3), host, b"m/")
     payload = b"depot-pack-test-0123456789"
     rows = [(digest(payload), 5, payload)]
     valid, index = pack(rows)
@@ -134,18 +203,31 @@ def main():
     wide, _ = pack([(digest(bytes([i])), 5, bytes([i])) for i in range(32)])
     orphan, _ = pack([(digest(b"orphan"), 5, b"orphan")])
     third, _ = pack([(digest(b"third"), 5, b"third")])
+    # FORMAT 2 AUTH: only the exact required Ed25519 signer is accepted.
+    ml_dsa = bytes(range(256)) * 18 + bytes(range(19))
+    ml_dsa_only, _ = pack(rows, authenticators=lambda root, _: [
+        (ML_DSA_87, digest(b"ml-dsa-87 public key"), ml_dsa)])
+    cosigned, _ = pack(rows, authenticators=lambda root, entries: [
+        *entries, (ML_DSA_87, digest(b"ml-dsa-87 public key"), ml_dsa)])
+    unknown_alg, _ = pack(rows, authenticators=lambda root, entries: [
+        (9, key_id, signature) for _, key_id, signature in entries])
+    wrong_domain, _ = pack(rows, message=b"hirsel.pack.v1\0")
+    legacy = legacy_pack(rows)
     # TestVerdict is a logical Kind carried in a physical RECORD row, with
     # evidence addressed by the raw SHA-256 of a physical BLOB row.
     evidence = b"fixture verdict evidence"
     evidence_address = digest(evidence)
-    verdict_key = framed(b"hirsel.test-pass.v3", bytes(32), b"")
-    # Compiler S1 fixed encoding: schema, lookup key, builder and checker sets,
-    # then stdout, stderr, laws and coverage blob references.
-    provenance = u64(1) + builder + u64(1) + digest(b"checker")
-    blob = evidence_address + u64(len(evidence))
-    verdict_payload = struct.pack("<I", 1) + verdict_key + provenance + blob * 4
+    verdict_key = framed(b"hirsel.test-pass.v4", bytes(32), b"")
+    verdict_payload = verdict_record(verdict_key, SENTINEL, evidence, builder=builder,
+                                     tester=tester)
     verdict_rows = [(verdict_key, 1, verdict_payload), (evidence_address, 5, evidence)]
     verdict, verdict_index = pack(verdict_rows, signer=TESTER)
+    ephemeral_rows = [
+        (verdict_key, 1, verdict_record(verdict_key, EPHEMERAL, evidence, builder=builder,
+                                        tester=tester, tool=True)),
+        (evidence_address, 5, evidence),
+    ]
+    ephemeral_verdict, _ = pack(ephemeral_rows, signer=TESTER)
     builder_verdict, _ = pack(verdict_rows)
     build_row = (digest(b"build record key"), 1, b"artifact record")
     builder_mixed, _ = pack([build_row, *verdict_rows])
@@ -182,9 +264,12 @@ def main():
         BUILDER_VERDICT=builder_verdict, BUILDER_MIXED=builder_mixed,
         BUILDER_BUILD=builder_build, TESTER_BUILD=tester_build, CROSS_ROLE_LISTING=cross_listing,
         EMPTY_CATALOG=empty, BAD_SIGNATURE=bad_signature, BAD_BODY=valid[:24]+b"!"+valid[25:],
-        BAD_OFFSET=bad_offset, BAD_KIND=bad_kind, WIDE_PACK=wide, ORPHAN=orphan, THIRD_PACK=third,
-        WRITE_JWT=jwt(), READ_JWT=jwt(ref="refs/pull/42/merge", event_name="pull_request",
-            workflow_ref="owner/repo/.github/workflows/build.yml@refs/pull/42/merge"),
+        BAD_OFFSET=bad_offset, BAD_KIND=bad_kind, BAD_ML_DSA=ml_dsa_only, BAD_COSIGNED=cosigned,
+        BAD_ALGORITHM=unknown_alg, BAD_DOMAIN=wrong_domain, BAD_LEGACY=legacy,
+        EPHEMERAL_VERDICT=ephemeral_verdict,
+        WIDE_PACK=wide, ORPHAN=orphan, THIRD_PACK=third,
+        WRITE_JWT=jwt(), READ_JWT=pull_request(42), OTHER_PR_JWT=pull_request(43),
+        BAD_PR_JWT=pull_request("4x2"),
         PR_MAIN_JWT=jwt(event_name="pull_request"), WRONG_AUD_JWT=jwt(aud="wrong"),
         WRONG_REPO_JWT=jwt(repository_id="18"), EXPIRED_JWT=jwt(exp=1),
         SKEW_JWT=jwt(nbf=1700000015, iat=1700000015),
@@ -198,7 +283,7 @@ def main():
         source += binary(name, data)
         if name in {
             "PACK", "WIDE_PACK", "ORPHAN", "THIRD_PACK", "VERDICT_PACK", "BUILDER_VERDICT",
-            "BUILDER_MIXED", "BUILDER_BUILD", "TESTER_BUILD",
+            "BUILDER_MIXED", "BUILDER_BUILD", "TESTER_BUILD", "EPHEMERAL_VERDICT",
         } or name.startswith("BAD_"):
             source += f'const {name}_NAME: String = "{digest(data).hex()}"\n'
     Path(__file__).with_name("fixtures.hirsel").write_text(source)

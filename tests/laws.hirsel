@@ -8,6 +8,10 @@ fn writer_token() -> Bytes {
     clone(b"fixture-writer")
 }
 
+fn span(text: String) -> Option[Bytes] {
+    Some(clone(string.as_bytes(text)))
+}
+
 fn binary(text: String) -> Bytes {
     let mut body: Bytes = list.new()
     assert(std.base64.decode_url(mut body, string.as_bytes(text), false))
@@ -15,11 +19,24 @@ fn binary(text: String) -> Bytes {
 }
 
 fn pack_path(name: String) -> String {
-    "/p/\(name)"
+    "/m/p/\(name)"
 }
 
 fn catalog_path() -> String {
-    "/c/\(BUILDER)/\(SCOPE)"
+    "/m/c/\(BUILDER)/\(SCOPE)"
+}
+
+// The namespace the Depot derives for READ_JWT: repository 17, pull request 42.
+const PR: String = "17/42"
+
+const OTHER_PR: String = "17/43"
+
+fn ephemeral_pack(namespace: String, name: String) -> String {
+    "/e/\(namespace)/p/\(name)"
+}
+
+fn ephemeral_catalog(namespace: String) -> String {
+    "/e/\(namespace)/c/\(BUILDER)/\(SCOPE)"
 }
 
 type Site: send {
@@ -116,8 +133,8 @@ type SiteSettings: send {
 
 fn site_defaults(clock: Clock) -> SiteSettings {
     SiteSettings(clock, retention: depot.Policy(max_bytes: 1048576, catalog_budget: 65536,
-        catalog_ttl_ms: 60000, orphan_grace_ms: 400, collect_ms: 50, object_ms: 5000), oidc: None,
-        testers: [binary(TESTER_KEY)], server_bytes: 134217728)
+        catalog_ttl_ms: 60000, ephemeral_ttl_ms: 604800000, orphan_grace_ms: 400, collect_ms: 50,
+        object_ms: 5000), oidc: None, testers: [binary(TESTER_KEY)], server_bytes: 134217728)
 }
 
 const PACK_RANDOM_SEED: u64 = 4305
@@ -258,17 +275,17 @@ fn round_trip(site: Site) waits {
     assert(first.status == 201)
     assert(create(site, path, writer_token(), binary(PACK)).status == 412)
     let full = get(site, path, reader_token())
-    assert(full.status == 200 && full.body == binary(PACK) && full.length == Some(b"332"))
+    assert(full.status == 200 && full.body == binary(PACK) && full.length == span("\(PACK_SIZE)"))
     let head = call(site, "HEAD", path, reader_token(), [("range", b"bytes=24-28")], b"")
     assert(head.status == 200 && head.body == b"" && head.etag == full.etag)
-    assert(head.length == Some(b"332"))
+    assert(head.length == span("\(PACK_SIZE)"))
     let part = call(site, "GET", path, reader_token(), [("range", b"bytes=24-28")], b"")
     assert(part.status == 206 && part.body == b"depot" && part.length == Some(b"5"))
-    assert(part.range == Some(b"bytes 24-28/332"))
+    assert(part.range == span("bytes 24-28/\(PACK_SIZE)"))
     let suffix = call(site, "GET", path, reader_token(), [("range", b"bytes=-8")], b"")
     assert(suffix.status == 206 && suffix.body == b"HPACKEND")
     let rejected = call(site, "GET", path, reader_token(), [("range", b"bytes=999-")], b"")
-    assert(rejected.status == 416 && rejected.range == Some(b"bytes */332"))
+    assert(rejected.status == 416 && rejected.range == span("bytes */\(PACK_SIZE)"))
     assert(create(site, catalog_path(), writer_token(), binary(WRONG_LISTING)).status == 422)
     let saved = create(site, catalog_path(), writer_token(), binary(CATALOG))
     assert(saved.status == 201)
@@ -295,6 +312,11 @@ fn refuses_unsigned(site: Site) waits {
         (BAD_BODY_NAME, BAD_BODY),
         (BAD_OFFSET_NAME, BAD_OFFSET),
         (BAD_KIND_NAME, BAD_KIND),
+        (BAD_ML_DSA_NAME, BAD_ML_DSA),
+        (BAD_COSIGNED_NAME, BAD_COSIGNED),
+        (BAD_ALGORITHM_NAME, BAD_ALGORITHM),
+        (BAD_DOMAIN_NAME, BAD_DOMAIN),
+        (BAD_LEGACY_NAME, BAD_LEGACY),
     ] {
         let path = pack_path(name)
         assert(create(site, path, writer_token(), binary(fixture)).status == 422)
@@ -341,9 +363,13 @@ fn bearer_authority(clock: Clock, random: Random, tasks: Tasks, net: Net) -> Res
 }
 
 fn until_absent(site: Site, path: String) waits {
+    until_absent_as(site, path, reader_token())
+}
+
+fn until_absent_as(site: Site, path: String, token: Bytes) waits {
     let due = std.clock.deadline_after_ms(host.mono_ns(site.clock), 5000)
     loop {
-        let current = get(site, path, reader_token())
+        let current = get(site, path, token)
         if current.status == 404 {
             return
         }
@@ -464,16 +490,16 @@ fn failed_erase_keeps_charge(net: Net, real: Clock, random: Random, tasks: Tasks
     limits.retention.max_bytes = PACK_SIZE + list.len(binary(ORPHAN))
     let harness = start_site_with(net, real, random, tasks, take bucket, take limits)
     // The failed digest sorts before the second digest.
-    assert(ORPHAN_NAME < PACK_NAME)
-    let first = pack_path(ORPHAN_NAME)
-    let second = pack_path(PACK_NAME)
-    assert(create(harness.site, first, writer_token(), binary(ORPHAN)).status == 201)
-    assert(create(harness.site, second, writer_token(), binary(PACK)).status == 201)
+    assert(PACK_NAME < ORPHAN_NAME)
+    let first = pack_path(PACK_NAME)
+    let second = pack_path(ORPHAN_NAME)
+    assert(create(harness.site, first, writer_token(), binary(PACK)).status == 201)
+    assert(create(harness.site, second, writer_token(), binary(ORPHAN)).status == 201)
     clock.set_wall(mut hand, 1700000000450)
     clock.advance_to(mut hand, 450000000)
     until_absent(harness.site, second)
     assert(get(harness.site, first, reader_token()).status == 404)
-    assert(create(harness.site, second, writer_token(), binary(PACK)).status == 201)
+    assert(create(harness.site, second, writer_token(), binary(ORPHAN)).status == 201)
     assert(create(harness.site, pack_path(THIRD_PACK_NAME), writer_token(), binary(
         THIRD_PACK)).status == 507)
     let report = finish_site(take harness)
@@ -510,7 +536,7 @@ fn catalog_budget_on_write(net: Net, clock: Clock, random: Random, tasks: Tasks)
         let site = view harness.site
         let path = catalog_path()
         let second =
-            "/c/\(BUILDER)/0000000000000000000000000000000000000000000000000000000000000002"
+            "/m/c/\(BUILDER)/0000000000000000000000000000000000000000000000000000000000000002"
         assert(create(site, pack_path(PACK_NAME), writer_token(), binary(PACK)).status == 201)
         let Reply(status, etag: take saved_tag, ..) = create(site, path, writer_token(),
             binary(CATALOG))
@@ -638,8 +664,8 @@ fn verdict_depot_protocol(net: Net, clock: Clock, random: Random, tasks: Tasks) 
     let harness = start_site(net, clock, random, tasks)
     {
         let site = view harness.site
-        let build = "/c/\(BUILDER)/\(BUILD_SCOPE)"
-        let verdict = "/c/\(TESTER_ID)/\(VERDICT_SCOPE)"
+        let build = "/m/c/\(BUILDER)/\(BUILD_SCOPE)"
+        let verdict = "/m/c/\(TESTER_ID)/\(VERDICT_SCOPE)"
         let pack = pack_path(VERDICT_PACK_NAME)
         assert(create(site, pack_path(PACK_NAME), writer_token(), binary(PACK)).status == 201)
         assert(create(site, build, writer_token(), binary(CATALOG)).status == 201)
@@ -855,5 +881,183 @@ fn identical_uploads_share_one_reservation(net: Net, real: Clock, random: Random
     assert(stored == 2)
     assert(option.unwrap(map.get(report.objects, object_key(1))).data == binary(PACK))
     assert(option.unwrap(map.get(report.objects, object_key(2))).data == binary(ORPHAN))
+    Ok(())
+}
+
+fn tiers(site: Site) waits {
+    let t1 = binary(READ_JWT)
+    let other = binary(OTHER_PR_JWT)
+    let t2 = binary(WRITE_JWT)
+    let own = ephemeral_pack(PR, PACK_NAME)
+    let foreign = ephemeral_pack(OTHER_PR, PACK_NAME)
+    let main = pack_path(PACK_NAME)
+    for path in [pack_path(PACK_NAME), ephemeral_pack(PR, PACK_NAME), ephemeral_catalog(PR),
+        catalog_path()] {
+        assert(create(site, path, b"", binary(PACK)).status == 401)
+        assert(get(site, path, b"").status == 401)
+    }
+    assert(create(site, own, binary(BAD_PR_JWT), binary(PACK)).status == 401)
+    // T1 writes only the namespace its credential is bound to.
+    assert(create(site, main, t1, binary(PACK)).status == 403)
+    assert(create(site, foreign, t1, binary(PACK)).status == 403)
+    assert(create(site, own, t1, binary(PACK)).status == 201)
+    assert(create(site, own, t1, binary(PACK)).status == 412)
+    // A catalog lists only packs of its own namespace.
+    assert(create(site, catalog_path(), t2, binary(CATALOG)).status == 422)
+    assert(create(site, ephemeral_catalog(OTHER_PR), other, binary(CATALOG)).status == 422)
+    let listed = create(site, ephemeral_catalog(PR), t1, binary(CATALOG))
+    assert(listed.status == 201)
+    let stale = call(site, "PUT", ephemeral_catalog(PR), t1, [("if-match", b"\"stale\"")],
+        binary(EMPTY_CATALOG))
+    assert(stale.status == 412)
+    // T2 writes and reads the main namespace only.
+    assert(create(site, own, t2, binary(PACK)).status == 403)
+    assert(create(site, main, t2, binary(PACK)).status == 201)
+    assert(create(site, catalog_path(), t2, binary(CATALOG)).status == 201)
+    assert(get(site, own, t2).status == 403)
+    assert(get(site, ephemeral_catalog(PR), t2).status == 403)
+    // T1 reads the main namespace and its own, never another's.
+    assert(get(site, main, t1).body == binary(PACK))
+    assert(get(site, catalog_path(), t1).body == binary(CATALOG))
+    let mine = get(site, ephemeral_catalog(PR), t1)
+    assert(mine.status == 200 && mine.body == binary(CATALOG) && mine.etag == listed.etag)
+    let unchanged = call(site, "GET", ephemeral_catalog(PR), t1,
+        [("if-none-match", option.unwrap(clone(mine.etag)))], b"")
+    assert(unchanged.status == 304 && unchanged.body == b"")
+    let part = call(site, "GET", own, t1, [("range", b"bytes=24-28")], b"")
+    assert(part.status == 206 && part.body == b"depot" && part.range == span(
+        "bytes 24-28/\(PACK_SIZE)"))
+    let beyond = call(site, "GET", own, t1, [("range", b"bytes=99999-")], b"")
+    assert(beyond.status == 416)
+    let renamed = call(site, "PUT", ephemeral_catalog(PR), t1,
+        [("if-match", option.unwrap(clone(listed.etag)))], binary(EMPTY_CATALOG))
+    assert(renamed.status == 201)
+    assert(get(site, own, other).status == 403)
+    assert(get(site, ephemeral_catalog(PR), other).status == 403)
+    assert(get(site, foreign, other).status == 404)
+    assert(get(site, main, other).body == binary(PACK))
+    // The static read token reads the main namespace only and writes nothing.
+    assert(get(site, main, reader_token()).body == binary(PACK))
+    assert(get(site, own, reader_token()).status == 403)
+    assert(create(site, pack_path(ORPHAN_NAME), reader_token(), binary(ORPHAN)).status == 403)
+    // A verdict travels at the tier of the namespace it is written to.
+    assert(create(site, ephemeral_pack(PR, VERDICT_PACK_NAME), t1, binary(VERDICT_PACK)).status ==
+        403)
+    assert(create(site, pack_path(EPHEMERAL_VERDICT_NAME), t2, binary(EPHEMERAL_VERDICT)).status ==
+        403)
+    assert(create(site, ephemeral_pack(PR, EPHEMERAL_VERDICT_NAME), t1, binary(
+        EPHEMERAL_VERDICT)).status == 201)
+    assert(create(site, pack_path(VERDICT_PACK_NAME), t2, binary(VERDICT_PACK)).status == 201)
+}
+
+@test
+fn trust_tiers(clock: Clock, random: Random, tasks: Tasks, net: Net) -> Result[(), String] waits {
+    let (directory, take fs) = jwks_directory(tasks, clock)
+    let mut limits = site_defaults(clock)
+    limits.oidc = Some(authority.KeyFile(directory, path: "keys", max_bytes: 4096, refresh_ms: 100))
+    let harness = start_site_with(net, clock, random, tasks, s3.bucket.spec(123), take limits)
+    tiers(harness.site)
+    let _ = finish_site(take harness)
+    let _ = std.task.cancel_join(take fs)
+    Ok(())
+}
+
+fn grammar(site: Site) waits {
+    for path in [
+        "/e/17/./42/p/\(PACK_NAME)",
+        "/e/17/../42/p/\(PACK_NAME)",
+        "/m/p/../p/\(PACK_NAME)",
+        "/e//p/\(PACK_NAME)",
+        "/e/17//42/p/\(PACK_NAME)",
+        "/m//p/\(PACK_NAME)",
+        "/m/p/\(PACK_NAME)/",
+        "/e/17/4~2/p/\(PACK_NAME)",
+        "/e/17/4%2F2/p/\(PACK_NAME)",
+        "/e/17/%34%32/p/\(PACK_NAME)",
+        "/m/p/\(PACK_NAME)?x=1",
+    ] {
+        let refused = create(site, path, writer_token(), binary(PACK))
+        if refused.status != 400 {
+            fail("\(path) returned HTTP \(refused.status) to a write")
+        }
+        let read = get(site, path, reader_token())
+        if read.status != 400 {
+            fail("\(path) returned HTTP \(read.status) to a read")
+        }
+    }
+    for path in [
+        "/e/p/\(PACK_NAME)",
+        "/e/17/42/c/\(BUILDER)",
+        "/m/x/\(PACK_NAME)",
+        "/m/p/abc",
+        "/m/p/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "/p/\(PACK_NAME)",
+        "/c/\(BUILDER)/\(SCOPE)",
+    ] {
+        let missing = create(site, path, writer_token(), binary(PACK))
+        if missing.status != 404 {
+            fail("\(path) returned HTTP \(missing.status)")
+        }
+    }
+    assert(create(site, pack_path(PACK_NAME), writer_token(), binary(PACK)).status == 201)
+    assert(get(site, pack_path(PACK_NAME), reader_token()).body == binary(PACK))
+}
+
+@test
+fn segment_grammar(clock: Clock, random: Random, tasks: Tasks, net: Net) -> Result[(),
+    String] waits {
+    let _ = exercise(net, clock, random, tasks, grammar)
+    Ok(())
+}
+
+@test
+fn ephemeral_ttl(net: Net, real: Clock, random: Random, tasks: Tasks) -> Result[(), String] waits {
+    let (time, take h) = provide.clock(0, 1700000000000)
+    let mut hand = take h
+    let (directory, take fs) = jwks_directory(tasks, real)
+    let mut limits = site_defaults(time)
+    limits.oidc = Some(authority.KeyFile(directory, path: "keys", max_bytes: 4096, refresh_ms: 100))
+    limits.retention.ephemeral_ttl_ms = 1000
+    limits.retention.collect_ms = 60000
+    let harness = start_site_with(net, real, random, tasks, s3.bucket.spec(123), take limits)
+    {
+        let site = view harness.site
+        let t1 = binary(READ_JWT)
+        let t2 = binary(WRITE_JWT)
+        let listed = ephemeral_pack(PR, PACK_NAME)
+        let orphan = ephemeral_pack(PR, ORPHAN_NAME)
+        assert(create(site, listed, t1, binary(PACK)).status == 201)
+        assert(create(site, orphan, t1, binary(ORPHAN)).status == 201)
+        assert(create(site, ephemeral_catalog(PR), t1, binary(CATALOG)).status == 201)
+        assert(create(site, pack_path(PACK_NAME), t2, binary(PACK)).status == 201)
+        assert(create(site, catalog_path(), t2, binary(CATALOG)).status == 201)
+        clock.set_wall(mut hand, 1700000000999)
+        assert(get(site, ephemeral_catalog(PR), t1).status == 200)
+        assert(get(site, orphan, t1).body == binary(ORPHAN))
+        // Reads refuse expired ephemeral objects before any collection runs.
+        clock.set_wall(mut hand, 1700000001000)
+        assert(get(site, ephemeral_catalog(PR), t1).status == 404)
+        assert(get(site, orphan, t1).status == 404)
+        assert(get(site, catalog_path(), t1).body == binary(CATALOG))
+        // Collection expires the namespace's catalog, then its packs.
+        clock.advance_to(mut hand, 60000000000)
+        until_absent_as(site, orphan, t1)
+        clock.set_wall(mut hand, 1700000001400)
+        clock.advance_to(mut hand, 120000000000)
+        until_absent_as(site, listed, t1)
+        assert(get(site, pack_path(PACK_NAME), t1).body == binary(PACK))
+        assert(get(site, catalog_path(), t2).body == binary(CATALOG))
+    }
+    let report = finish_site(take harness)
+    let _ = std.task.cancel_join(take fs)
+    for (ordinal, kept) in [(1u64, false), (2u64, false), (3u64, true)] {
+        let present = match map.get(report.objects, object_key(ordinal)) {
+            Some(_) => true,
+            None => false,
+        }
+        if present != kept {
+            fail("pack object \(ordinal) present: \(present)")
+        }
+    }
     Ok(())
 }

@@ -33,6 +33,7 @@ type Settings: codec {
     ledger_bytes: u64,
     catalog_budget: u64,
     catalog_ttl_ms: u64,
+    ephemeral_ttl_ms: u64,
     orphan_grace_ms: u64,
     collect_ms: u64,
     object_ms: u64,
@@ -147,8 +148,9 @@ fn policy(cfg: Settings, directory: Dir, read: Secret, write: Secret) -> Result[
         queue: cfg.queue, upload_bytes: cfg.upload_bytes, server_bytes: cfg.server_bytes,
         connection_state_bytes: cfg.connection_state_bytes), retention: depot.Policy(
         max_bytes: cfg.ledger_bytes, catalog_budget: cfg.catalog_budget,
-        catalog_ttl_ms: cfg.catalog_ttl_ms, orphan_grace_ms: cfg.orphan_grace_ms,
-        collect_ms: cfg.collect_ms, object_ms: cfg.object_ms)))
+        catalog_ttl_ms: cfg.catalog_ttl_ms, ephemeral_ttl_ms: cfg.ephemeral_ttl_ms,
+        orphan_grace_ms: cfg.orphan_grace_ms, collect_ms: cfg.collect_ms,
+        object_ms: cfg.object_ms)))
 }
 
 fn open_client(cfg: Settings, net: Net, tasks: Tasks, clock: Clock, random: Random, key: Secret,

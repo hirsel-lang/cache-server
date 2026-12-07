@@ -1,7 +1,7 @@
 """Exercise the installed compiler's signed depot client against the HTTPS Place.
 
-Run with a toolchain containing hirsel@9eddcc7c or later on PATH. The toolchain
-at 9eddcc7c has no bearer transport. A loopback-only relay supplies the fixture
+Run with a toolchain containing hirsel@90eaf1ed or later on PATH, which writes
+FORMAT 2 packs to the m/ namespace. The probe passes no bearer option to it. A loopback-only relay supplies the fixture
 credential without changing the compiler's paths, HTTP conditions, or bodies.
 """
 import base64
@@ -168,7 +168,7 @@ def prove(scratch, port, pem):
     direct = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     direct.connect()
     direct.sock = tls.wrap_socket(direct.sock, server_hostname="cache.test")
-    direct.request("GET", "/p/" + "0" * 64)
+    direct.request("GET", "/m/p/" + "0" * 64)
     assert direct.getresponse().status == 401
     direct.close()
     trace = []
@@ -177,9 +177,9 @@ def prove(scratch, port, pem):
         remote_config(writer, base, public, key)
         cold, compiled = run_app(app, writer)
         assert compiled > 0, compiled
-        assert any(method == "PUT" and path.startswith("/p/") and status == 201
+        assert any(method == "PUT" and path.startswith("/m/p/") and status == 201
                    for method, path, _, status in trace), trace
-        assert any(method == "PUT" and path.startswith("/c/") and status == 201
+        assert any(method == "PUT" and path.startswith("/m/c/") and status == 201
                    for method, path, _, status in trace), trace
 
         trace.clear()
@@ -187,9 +187,9 @@ def prove(scratch, port, pem):
         remote_config(reader, base, public)
         warm, rebuilt = run_app(app, reader)
         assert rebuilt == 0 and warm == cold, (rebuilt, warm == cold)
-        assert any(method == "GET" and path.startswith("/c/") and status == 200
+        assert any(method == "GET" and path.startswith("/m/c/") and status == 200
                    for method, path, _, status in trace), trace
-        ranged = [request for request in trace if request[0] == "GET" and request[1].startswith("/p/")]
+        ranged = [request for request in trace if request[0] == "GET" and request[1].startswith("/m/p/")]
         assert len(ranged) >= 2 and all(kind and status == 206 for _, _, kind, status in ranged), trace
     print("Compiler cold upload and fresh reader passed. Reader compiled 0 and linked identical bytes.")
 

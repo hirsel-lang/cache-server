@@ -2,7 +2,11 @@ const HEAD: u64 = 24
 
 const ROW: u64 = 64
 
-const TAIL: u64 = 144
+const TAIL: u64 = 72
+
+const AUTH_ENTRY: u64 = 48
+
+const ED25519: u8 = 2
 
 const RECORD: u8 = 1
 
@@ -21,10 +25,15 @@ pub type Verified: send {
     index: u64,
     listings: List[Listing],
     build_records: bool,
-    test_verdicts: bool,
+    // One bit per TestVerdict tier: 1 << Local, Ephemeral, Sentinel or Release.
+    verdict_tiers: u64,
 }
 
-pub type Error: send = Layout | Signature | Digest | Kind
+pub const EPHEMERAL: u64 = 2
+
+pub const SENTINEL: u64 = 4
+
+pub type Error: send = Layout | Signature | Digest | Kind | Algorithm
 
 fn le(b: Bytes, at: u64, n: u64) -> u64 noalloc {
     let mut value = 0u64
@@ -101,63 +110,203 @@ fn name(b: Bytes, at: u64) -> String {
     take text
 }
 
-fn verified_seal(b: Bytes, key: Bytes, index: u64, tail: u64) -> Result[(), Error] {
+// AUTH is a u32 count and 4 zero bytes, then entries strictly ordered by
+// (algorithm, key ID): algorithm u8, 7 zero bytes, key ID, u32 signature
+// length, 4 zero bytes, and the signature zero-padded to 8 bytes.
+fn auth_layout(b: Bytes, auth: u64, tail: u64) -> Result[(), Error] {
+    if tail - auth < 8 || !zero(b, auth + 4, 4) {
+        return Error(Layout)
+    }
+    let count = le(b, auth, 4)
+    if count == 0 {
+        return Error(Layout)
+    }
+    let mut cursor = auth + 8
+    let mut previous: Option[u64] = None
+    for _i in 0u64 .. count {
+        if tail - cursor < AUTH_ENTRY || !zero(b, cursor + 1, 7) || !zero(b, cursor + 44, 4) {
+            return Error(Layout)
+        }
+        let length = le(b, cursor + 40, 4)
+        let padded = (length + 7) & ~7u64
+        if padded > tail - cursor - AUTH_ENTRY || !zero(b, cursor + AUTH_ENTRY + length, padded -
+            length) {
+            return Error(Layout)
+        }
+        if let Some(last) = previous {
+            if b[last] > b[cursor] || (b[last] == b[cursor] && byte_order(b, last + 8, cursor + 8,
+                32) >= 0) {
+                return Error(Layout)
+            }
+        }
+        previous = Some(cursor)
+        cursor += AUTH_ENTRY + padded
+    }
+    if cursor != tail {
+        return Error(Layout)
+    }
+    Ok(())
+}
+
+fn verified_seal(b: Bytes, key: Bytes, index: u64, auth: u64, tail: u64) -> Result[(), Error] {
     let mut sum = std.check.start()
     std.check.add(mut sum, b, 0, HEAD)
-    std.check.add(mut sum, b, index, tail + 128)
-    if std.check.finish(sum) != le(b, tail + 128, 8) {
+    std.check.add(mut sum, b, index, tail + 56)
+    if std.check.finish(sum) != le(b, tail + 56, 8) {
         return Error(Digest)
     }
     let mut hash = std.sha256.start()
     std.sha256.add(mut hash, b, 0, HEAD)
-    std.sha256.add(mut hash, b, index, tail + 24)
+    std.sha256.add(mut hash, b, index, auth)
+    std.sha256.add(mut hash, b, tail, tail + 24)
     let root = std.sha256.finish(hash)
     let raw = bytebuf.view_inline(root, 0, 32)
     if raw != list.slice(b, tail + 24, tail + 56) {
         return Error(Digest)
     }
-    let mut message: Bytes = clone(b"hirsel.pack.v1\x00")
+    auth_layout(b, auth, tail)?
+    // The only accepted signer set is the single Ed25519 key of the uploader's
+    // role, so ML-DSA-87 and unknown algorithms refuse even beside it.
+    let mut cursor = auth + 8
+    while cursor < tail {
+        if b[cursor] != ED25519 {
+            return Error(Algorithm)
+        }
+        cursor += AUTH_ENTRY + ((le(b, cursor + 40, 4) + 7) & ~7u64)
+    }
+    let entry = auth + 8
+    if le(b, auth, 4) != 1 || list.slice(b, entry + 8, entry + 40) != key || le(b, entry + 40, 4) !=
+        64 {
+        return Error(Signature)
+    }
+    let mut message: Bytes = clone(b"hirsel.pack.v2\x00")
     list.extend(mut message, raw)
-    if ed25519.weak_point(key) || !ed25519.verify(key, message, list.slice(b, tail + 64, tail +
-        128)) {
+    if ed25519.weak_point(key) || !ed25519.verify(key, message,
+        list.slice(b, entry + AUTH_ENTRY, entry + AUTH_ENTRY + 64)) {
         return Error(Signature)
     }
     Ok(())
 }
 
-// The S1 verdict record uses fixed-width encoding: schema 1, the lookup key,
-// two counted lists of 32-byte provenance IDs, and four (SHA-256, u64) blobs.
-fn is_test_verdict(b: Bytes, row: u64, at: u64, size: u64) -> bool noalloc {
-    let evidence_size: u64 = 4 * (32 + 8)
-    if size < 4 + 32 + 2 * 8 + evidence_size || le(b, at, 4) != 1 || byte_order(b, row + 8, at + 4,
-        32) != 0 {
-        return false
+fn skip(mut cursor: u64, end: u64, n: u64) -> Option[()] noalloc {
+    if end - cursor < n {
+        return None
     }
-    let end = at + size - evidence_size
-    let mut cursor = at + 4 + 32
-    for _i in 0u64 .. 2 {
-        if end - cursor < 8 {
-            return false
-        }
-        let count = le(b, cursor, 8)
-        cursor += 8
-        if count > (end - cursor) / 32 {
-            return false
-        }
-        cursor += count * 32
+    cursor += n
+    Some(())
+}
+
+fn number(b: Bytes, mut cursor: u64, end: u64, n: u64) -> Option[u64] noalloc {
+    let at = cursor
+    skip(mut cursor, end, n)?
+    Some(le(b, at, n))
+}
+
+type Text: key = Any | Filled | Word
+
+fn counted(b: Bytes, mut cursor: u64, end: u64, rule: Text) -> Option[()] {
+    let length = number(b, mut cursor, end, 8)?
+    let at = cursor
+    skip(mut cursor, end, length)?
+    if rule != Any && length == 0 {
+        return None
     }
-    cursor == end
+    if rule == Word {
+        for i in at .. at + length {
+            let c = b[i]
+            if !(c >= b'a' && c <= b'z') && !(c >= b'0' && c <= b'9') && c != b'.' && c != b'_' &&
+                c != b'-' {
+                return None
+            }
+        }
+    }
+    let _ = string.view_utf8(list.slice(b, at, at + length))?
+    Some(())
+}
+
+fn identities(b: Bytes, mut cursor: u64, end: u64) -> Option[()] {
+    let count = number(b, mut cursor, end, 8)?
+    if count > (end - cursor) / 32 {
+        return None
+    }
+    skip(mut cursor, end, count * 32)
+}
+
+// The schema 3 verdict record in the compiler's fixed encoding: enum variants
+// are u32 indexes, strings and collections u64-counted, options a u8 tag. A
+// RECORD row that parses as one, keyed by its row name, is a TestVerdict.
+fn verdict_tier(b: Bytes, row: u64, at: u64, size: u64) -> Option[u64] {
+    let end = at + size
+    let mut c = at
+    if number(b, mut c, end, 4)? != 3 || end - c < 64 || byte_order(b, row + 8, c, 32) != 0 {
+        return None
+    }
+    c += 64
+    match number(b, mut c, end, 4)? {
+        0 => {
+            counted(b, mut c, end, Word)?
+            skip(mut c, end, 32)?
+        },
+        1 => {
+            counted(b, mut c, end, Word)?
+            skip(mut c, end, 4)?
+        },
+        _ => return None,
+    }
+    let tier = number(b, mut c, end, 4)?
+    if tier > 3 {
+        return None
+    }
+    skip(mut c, end, 8)?
+    for _i in 0u64 .. 3 {
+        identities(b, mut c, end)?
+    }
+    match number(b, mut c, end, 4)? {
+        0 => (),
+        1 => {
+            skip(mut c, end, 20)?
+            for _i in 0u64 .. number(b, mut c, end, 8)? {
+                counted(b, mut c, end, Any)?
+                skip(mut c, end, 8)?
+            }
+        },
+        2 => {
+            for _i in 0u64 .. number(b, mut c, end, 8)? {
+                counted(b, mut c, end, Any)?
+            }
+        },
+        3 => {
+            counted(b, mut c, end, Filled)?
+            match number(b, mut c, end, 1)? {
+                0 => (),
+                1 => skip(mut c, end, 4)?,
+                _ => return None,
+            }
+        },
+        4 => {
+            let lo = number(b, mut c, end, 8)?
+            if lo > number(b, mut c, end, 8)? {
+                return None
+            }
+            skip(mut c, end, 32)?
+        },
+        _ => return None,
+    }
+    skip(mut c, end, 8 + 4 * (32 + 8))?
+    if c != end {
+        return None
+    }
+    Some(tier)
 }
 
 pub fn verify(b: Bytes, key: Bytes, catalog: bool) -> Result[Verified, Error] {
     let size = list.len(b)
-    if size < HEAD + TAIL || list.slice(b, 0, 8) != b"HIRSELPK" || le(b, 8, 4) != 1 || le(b, 12,
-        4) != 0 || le(b, 16, 4) != 4 || le(b, 20, 4) != 0 {
+    if size < HEAD + TAIL || list.slice(b, 0, 8) != b"HIRSELPK" || le(b, 8, 4) != 2 || le(b, 12,
+        4) != 0 || le(b, 16, 4) != 5 || le(b, 20, 4) != 0 {
         return Error(Layout)
     }
     let tail = size - TAIL
-    if list.slice(b, size - 8, size) != b"HPACKEND" || !zero(b, tail + 20, 4) || b[tail + 56] !=
-        2u8 || !zero(b, tail + 57, 7) {
+    if list.slice(b, size - 8, size) != b"HPACKEND" || !zero(b, tail + 20, 4) {
         return Error(Layout)
     }
     let index = le(b, tail, 8)
@@ -172,13 +321,13 @@ pub fn verify(b: Bytes, key: Bytes, catalog: bool) -> Result[Verified, Error] {
     let fano = rows * ROW
     let origin_table = fano + buckets * 4
     let hashes = origin_table + origins * 32
-    if hashes + rows * 32 != tail - index || !zero(b, index + origin_table, 32) {
+    if hashes + rows * 32 > tail - index || !zero(b, index + origin_table, 32) {
         return Error(Layout)
     }
-    verified_seal(b, key, index, tail)?
+    verified_seal(b, key, index, index + hashes + rows * 32, tail)?
     let mut listings: List[Listing] = list.new()
     let mut build_records = false
-    let mut test_verdicts = false
+    let mut verdict_tiers = 0u64
     let mut bucket = 0u64
     let mut payload_end = HEAD
     for i in 0u64 .. rows {
@@ -228,8 +377,8 @@ pub fn verify(b: Bytes, key: Bytes, catalog: bool) -> Result[Verified, Error] {
                 return Error(Digest)
             }
         } else if kind == RECORD {
-            if is_test_verdict(b, row, at, stored) {
-                test_verdicts = true
+            if let Some(tier) = verdict_tier(b, row, at, stored) {
+                verdict_tiers |= 1u64 << tier
             } else {
                 build_records = true
             }
@@ -246,5 +395,5 @@ pub fn verify(b: Bytes, key: Bytes, catalog: bool) -> Result[Verified, Error] {
         }
         bucket += 1
     }
-    Ok(Verified(digest: digest(b), index, listings: take listings, build_records, test_verdicts))
+    Ok(Verified(digest: digest(b), index, listings: take listings, build_records, verdict_tiers))
 }

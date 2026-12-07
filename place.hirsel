@@ -47,29 +47,88 @@ fn hash_path(value: String) -> bool noalloc {
     true
 }
 
-fn target(req: std.http.Request) -> Option[depot.Target] {
+fn segment(value: String) -> bool noalloc {
+    if value == "" || value == "." || value == ".." {
+        return false
+    }
+    for b in string.as_bytes(value) {
+        if !(b >= b'0' && b <= b'9') && !(b >= b'a' && b <= b'z') && !(b >= b'A' && b <= b'Z') &&
+            b != b'.' && b != b'_' && b != b'-' {
+            return false
+        }
+    }
+    true
+}
+
+// Paths are m/p/<sha256>, m/c/<key-id>/<scope>, e/<ns>/p/<sha256> and
+// e/<ns>/c/<key-id>/<scope>, where <ns> is one or more segments. Parsing the
+// raw path keeps percent-escapes out of the grammar: a bad segment is 400, a
+// well-formed path naming no object is 404.
+fn target(req: std.http.Request) -> Result[depot.Target, u16] {
     if list.len(std.http.query(req)) != 0 {
-        return None
+        return Error(400)
     }
-    let name = std.http.capture(req, "name")?
-    if !hash_path(name) {
-        return None
+    let Some(raw) = string.view_utf8(std.http.path(req)) else {
+        return Error(400)
     }
-    if let Some(scope) = std.http.capture(req, "scope") {
-        if !hash_path(scope) {
-            return None
+    let Some(after_root) = std.string.strip_prefix(raw, "/") else {
+        return Error(400)
+    }
+    let mut rest = after_root
+    let mut parts: List[String] = list.new()
+    loop {
+        let (part, more) = match std.string.split_once(rest, "/") {
+            Some((part, after)) => (part, Some(after)),
+            None => (rest, None),
         }
-        let canonical = "/c/\(name)/\(scope)"
-        if std.http.target(req) != string.as_bytes(canonical) {
-            return None
+        if !segment(part) {
+            return Error(400)
         }
-        return Some(CatalogPath(string.from(name), string.from(scope)))
+        list.push(mut parts, string.from(part))
+        match more {
+            Some(after) => {
+                rest = after
+            },
+            None => break,
+        }
     }
-    let canonical = "/p/\(name)"
-    if std.http.target(req) != string.as_bytes(canonical) {
-        return None
+    let n = list.len(parts)
+    let (catalog, names) = if n >= 3 && parts[n - 2] == "p" && hash_path(parts[n - 1]) {
+        (false, 2u64)
+    } else if n >= 4 && parts[n - 3] == "c" && hash_path(parts[n - 2]) && hash_path(parts[n - 1]) {
+        (true, 3u64)
+    } else {
+        return Error(404)
     }
-    Some(PackPath(string.from(name)))
+    let mut namespace = "\(parts[0])/"
+    if parts[0] == "m" && n != names + 1 {
+        return Error(404)
+    }
+    if parts[0] == "e" {
+        if n == names + 1 {
+            return Error(404)
+        }
+        for i in 1u64 .. n - names {
+            namespace = "\(namespace)\(parts[i])/"
+        }
+    }
+    if catalog {
+        return Ok(CatalogPath(take namespace, clone(parts[n - 2]), clone(parts[n - 1])))
+    }
+    Ok(PackPath(take namespace, clone(parts[n - 1])))
+}
+
+// T2 writes m/; every credential reads it. T1 reads and writes only the
+// e/<ns>/ bound to its credential. The client's own claims never widen this.
+fn permitted(access: authority.Access, path: depot.Target, write: bool) -> bool {
+    let namespace = depot.prefix(path)
+    if namespace == "m/" {
+        return !write || access == Write
+    }
+    match access {
+        Ephemeral(bound) => namespace == "e/\(bound)/",
+        _ => false,
+    }
 }
 
 fn copy_header(req: std.http.Request, field: Bytes) -> Option[Bytes] {
@@ -100,20 +159,26 @@ fn condition(req: std.http.Request, catalog: bool) -> Result[depot.Condition, u1
 fn verify_upload(keys: List[SigningKey], body: Bytes, path: depot.Target) -> Result[(String,
     hpack.Verified), u16] {
     let catalog = match path {
-        CatalogPath(_, _) => true,
-        PackPath(_) => false,
+        CatalogPath(_, _, _) => true,
+        PackPath(_, _) => false,
+    }
+    // A verdict travels at the tier of the namespace it is written to.
+    let tier = if depot.prefix(path) == "m/" {
+        hpack.SENTINEL
+    } else {
+        hpack.EPHEMERAL
     }
     for key in keys {
-        if let CatalogPath(named, _) = path {
+        if let CatalogPath(_, named, _) = path {
             if named != key.id {
                 continue
             }
         }
         if let Ok(take checked) = hpack.verify(body, key.public, catalog) {
             let forbidden = match key.role {
-                Builder => checked.test_verdicts,
+                Builder => checked.verdict_tiers != 0,
                 Tester => checked.build_records,
-            }
+            } || checked.verdict_tiers & ~tier != 0
             if forbidden {
                 return Error(403)
             }
@@ -126,8 +191,8 @@ fn verify_upload(keys: List[SigningKey], body: Bytes, path: depot.Target) -> Res
 fn ingest(req: std.http.Request, mut wire: std.http.Responder, state: State,
     take path: depot.Target, take slot: depot.UploadSlot) -> Result[depot.Query, u16] waits {
     let catalog = match path {
-        CatalogPath(_, _) => true,
-        PackPath(_) => false,
+        CatalogPath(_, _, _) => true,
+        PackPath(_, _) => false,
     }
     let required = condition(req, catalog)?
     let max = if catalog {
@@ -248,11 +313,12 @@ fn handle(req: std.http.Request, r: Region, mut wire: std.http.Responder, state:
     let Some(access) = authority.authenticate(state.auth, req, r, host.wall_ms(state.clock)) else {
         return response(req, depot.empty(401), head)
     }
-    if write && access != Write {
-        return response(req, depot.empty(403), head)
+    let path = match target(req) {
+        Ok(take path) => take path,
+        Error(status) => return response(req, depot.empty(status), head),
     }
-    let Some(take path) = target(req) else {
-        return response(req, depot.empty(404), head)
+    if !permitted(access, path, write) {
+        return response(req, depot.empty(403), head)
     }
     let deadline = std.http.handler_deadline(req)
     let query = if write {
@@ -296,13 +362,13 @@ fn handle(req: std.http.Request, r: Region, mut wire: std.http.Responder, state:
 fn make_routes() -> Result[std.router.Router[State], Error] {
     let mut routes: std.router.Builder[State] = std.router.builder()
     for method in ["GET", "HEAD", "PUT"] {
-        let mut pack = std.router.raw(handle)
-        if method == "GET" {
-            pack.stream_bytes = Some(STREAM_BYTES)
+        for space in ["/m/{rest...}", "/e/{rest...}"] {
+            let mut route = std.router.raw(handle)
+            if method == "GET" {
+                route.stream_bytes = Some(STREAM_BYTES)
+            }
+            std.router.add(mut routes, method, space, take route) ?=> |_| Configuration
         }
-        std.router.add(mut routes, method, "/p/{name}", take pack) ?=> |_| Configuration
-        std.router.add(mut routes, method, "/c/{name}/{scope}", std.router.raw(
-            handle)) ?=> |_| Configuration
     }
     Ok(std.router.build(take routes) ?=> |_| Configuration)
 }
@@ -379,8 +445,9 @@ pub fn serve(take listeners: List[Listener], take tls: std.https.Server, take db
         limits.server_bytes == 0 || limits.server_bytes < handler_total ||
         limits.connection_state_bytes == 0 || lanes < 2 || limits.upload_bytes < largest ||
         config.retention.collect_ms == 0 || config.retention.object_ms == 0 ||
-        config.auth.read_token == None && config.auth.write_token == None && !oidc_configured(
-        config.auth) || (list.len(config.builders) == 0 && list.len(config.trusted_testers) == 0) {
+        config.retention.ephemeral_ttl_ms == 0 || config.auth.read_token == None &&
+        config.auth.write_token == None && !oidc_configured(config.auth) || (list.len(
+        config.builders) == 0 && list.len(config.trusted_testers) == 0) {
         return Error(Configuration)
     }
     if let Some(token) = config.auth.read_token {

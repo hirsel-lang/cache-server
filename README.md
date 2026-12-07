@@ -1,19 +1,44 @@
 # Hirsel cache server
 
 An HTTPS depot for signed Hirsel compiler artifacts and test verdicts. The server verifies each
-upload independently, including its Ed25519 seal, section and row bounds,
-and stored payload hashes. A catalog can reference only admitted packs from
-its own signing key, with the size and index offset recorded during admission.
+upload independently: the `.hpack` FORMAT 2 layout, section and row bounds,
+stored payload hashes, and its `AUTH` section. `AUTH` must hold exactly one
+Ed25519 signature by the uploader's key over `hirsel.pack.v2\0` and the pack
+root. The server refuses ML-DSA-87 and unknown algorithms, alone or beside
+the Ed25519 entry, and FORMAT 1 packs. A catalog can reference only admitted
+packs of its own namespace and signing key, with the size and index offset
+recorded during admission.
 
 | Resource | Read | Write |
 | --- | --- | --- |
-| `/p/<sha256>` | GET, byte Range, HEAD | PUT with `If-None-Match: *` |
-| `/c/<keyid>/<scope>` | GET, byte Range, HEAD | PUT with `If-None-Match: *` to create or `If-Match: <etag>` to replace |
+| `/m/p/<sha256>`, `/e/<ns>/p/<sha256>` | GET, byte Range, HEAD | PUT with `If-None-Match: *` |
+| `/m/c/<keyid>/<scope>`, `/e/<ns>/c/<keyid>/<scope>` | GET, byte Range, HEAD | PUT with `If-None-Match: *` to create or `If-Match: <etag>` to replace |
 
-Both resources return a strong ETag and honor `If-None-Match` on reads. The
-server returns 412 for a failed write precondition. Every depot operation needs a
-bearer credential. Only the write grant can upload. A signing key proves
-the pack's origin separately from the request's bearer credential.
+`<ns>` is one or more `/`-separated segments. Every segment matches
+`[A-Za-z0-9._-]+` and is neither `.` nor `..`. A path with a bad segment,
+an empty segment, a percent-escape or a query returns 400. A well-formed path
+that names no resource returns 404. Both resources return a strong ETag and
+honor `If-None-Match` on reads. The server returns 412 for a failed write
+precondition. A signing key proves the pack's origin separately from the
+request's bearer credential.
+
+## Trust tiers
+
+Every depot operation needs a bearer credential. Without one the server
+returns 401. The server maps the credential to a namespace and never trusts a
+namespace the client claims. Any other access returns 403.
+
+| Credential | Reads | Writes |
+| --- | --- | --- |
+| T2: `write_token`, or OIDC push on `write_ref` | `m/` | `m/` |
+| `read_token` | `m/` | nothing |
+| T1: OIDC `pull_request` on `refs/pull/<n>/merge` | `m/` and `e/<repository_id>/<n>/` | `e/<repository_id>/<n>/` |
+
+A T1 client sets its cache namespace to `<repository_id>/<n>`. Test verdicts
+carry the tier of the namespace they are written to: `Sentinel` in `m/` and
+`Ephemeral` in `e/`. Any other verdict tier returns 403. Objects in `e/`
+expire `ephemeral_ttl_ms` (7 days is 604800000) after a catalog was saved or a pack was last
+listed. Reads refuse an expired object before collection reclaims it.
 
 ## Running
 
@@ -44,7 +69,9 @@ authorized to take over the writer's existing claim.
 Set `builders` and `trusted_testers` to disjoint lists of Ed25519 public keys
 encoded as hexadecimal strings. Either list may be empty. Builders own
 artifact catalogs and trusted testers own test verdict catalogs. Clients use
-the domain `hirsel.depot-verdict-scope.v1` for verdict catalogs. The Depot
+the domain `hirsel.depot-verdict-scope.v2` for verdict catalogs. The Depot
+treats a scope as an opaque digest; the client binds it to its `host:` or
+`tool:` verify domain and namespace prefix. The Depot
 checks the signing key against the key ID in the catalog path and requires
 every pack reference to have that owner. It returns 403 before storage
 admission if a builder signs a logical `Kind::TestVerdict` record or a trusted
@@ -60,8 +87,9 @@ replacing the file. The Depot rereads it at the configured interval and
 refuses OIDC tokens if the refreshed file is unavailable or invalid. It
 accepts RS256, ES256 and EdDSA with the corresponding JWK, and allows up to
 15 seconds of forward skew on `nbf` and `iat`. The workflow is the complete workflow path
-without its `@ref` suffix. A matching pull-request workflow has read
-authority. Only a matching push on the configured ref has write authority.
+without its `@ref` suffix and `repository_id` is the numeric repository ID.
+A matching pull-request workflow is T1. Only a matching push on the configured
+ref is T2.
 Set `oidc` to null to disable it.
 
 Set the admission limits `config_bytes`, `pack_bytes`, `catalog_bytes`,
@@ -84,8 +112,9 @@ after the body. It admits one upload per
 `max(pack_bytes, catalog_bytes)` bytes of `upload_bytes` before reading the
 request body. A full admission or transfer queue returns 503. A catalog
 write that would exceed `catalog_budget` returns 507. Set `catalog_ttl_ms`,
-`orphan_grace_ms` and `collect_ms` for retention. Collection expires old
-catalogs and reclaims unreferenced objects after the grace period. Set
+`ephemeral_ttl_ms`, `orphan_grace_ms` and `collect_ms` for retention.
+Collection expires old catalogs and reclaims unreferenced objects after the
+grace period, or at `ephemeral_ttl_ms` in `e/` if that is sooner. Set
 `drain_ms` for the HTTP shutdown window.
 
 ## Verification
@@ -95,9 +124,9 @@ cranelift,llvm -j 2`. The laws use HTTPS and a simulated S3 bucket through
 the ordinary server handler and objects@1 Store path. The signed fixtures can
 be regenerated with `python3 tests/write-fixtures.py`.
 
-Run `python3 tests/cross-client.py` with the signed depot compiler from
-`9eddcc7c` or later and OpenSSL available. The proof
+Run `python3 tests/cross-client.py` with the FORMAT 2 depot compiler from
+`90eaf1ed` or later and OpenSSL available. The proof
 runs the compiler's writer and a fresh reader. Its loopback relay adds the
-fixture bearer token because that compiler revision has no bearer option.
+fixture bearer token.
 The relay preserves the compiler's requests and the Place's status codes and
 bytes.
