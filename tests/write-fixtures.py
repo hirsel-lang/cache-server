@@ -85,7 +85,7 @@ def auth_section(entries):
 
 
 def pack(rows, *, signer=KEY, bad_signature=False, bad_offset=False, authenticators=None,
-         message=V2):
+         message=V2, encode_auth=auth_section):
     """A FORMAT 2 signed pack: HEAD payload* ROWS FANO ORIG HASH AUTH TAIL."""
     head = b"HIRSELPK" + struct.pack("<IIII", 2, 0, 5, 0)
     payload, index, fields = index_rows(rows, bad_offset)
@@ -96,7 +96,7 @@ def pack(rows, *, signer=KEY, bad_signature=False, bad_offset=False, authenticat
     entries = [(ED25519, public(signer), signature)]
     if authenticators is not None:
         entries = authenticators(root, entries)
-    auth = auth_section(entries)
+    auth = encode_auth(entries)
     sealed = index + auth + fields + root
     return head + payload + sealed + checksum(head + sealed) + b"HPACKEND", 24 + len(payload)
 
@@ -131,6 +131,8 @@ def jwt(*, alg="EdDSA", kid="fixture", signer=KEY, **overrides):
     claims = dict(
         iss="https://issuer.example",
         aud="cache-test",
+        sub="workload-fixture",
+        iat=1700000000,
         exp=4102444800,
         repository_id="17",
         workflow_ref="owner/repo/.github/workflows/build.yml@refs/heads/main",
@@ -138,6 +140,7 @@ def jwt(*, alg="EdDSA", kid="fixture", signer=KEY, **overrides):
         event_name="push",
     )
     claims.update(overrides)
+    claims = {key: value for key, value in claims.items() if value is not None}
     header = json.dumps(dict(alg=alg, kid=kid), separators=(",", ":")).encode()
     msg = base64url(header) + "." + base64url(
         json.dumps(claims, separators=(",", ":")).encode()
@@ -170,14 +173,16 @@ def text(body):
 SENTINEL, EPHEMERAL = 2, 1
 
 
-def verdict_record(key, tier, evidence, *, builder, tester, tool=False):
+def verdict_record(key, tier, evidence, *, builder, tester, tool=False, builders=None, outcome=None):
     if tool:
         domain = u32(1) + text(b"tlc") + u32(1)
-        outcome = u32(1) + u64(12) + u64(30) + u32(4) + u64(1) + text(b"deadlock") + u64(0)
+        default = u32(1) + u64(12) + u64(30) + u32(4) + u64(1) + text(b"deadlock") + u64(0)
     else:
         domain = u32(0) + text(b"x86_64-unknown-linux-gnu") + bytes(range(32))
-        outcome = u32(0)
-    basis = u64(1) + builder + u64(1) + digest(b"checker") + u64(1) + tester
+        default = u32(0)
+    outcome = default if outcome is None else outcome
+    builders = [builder] if builders is None else builders
+    basis = u64(len(builders)) + b"".join(builders) + u64(1) + digest(b"checker") + u64(1) + tester
     blob = digest(evidence) + u64(len(evidence))
     return (u32(3) + key + digest(b"config") + domain + u32(tier) + u64(0) + basis + outcome
             + u64(1234) + blob * 4)
@@ -220,6 +225,12 @@ def main():
     verdict_key = framed(b"hirsel.test-pass.v4", bytes(32), b"")
     verdict_payload = verdict_record(verdict_key, SENTINEL, evidence, builder=builder,
                                      tester=tester)
+    def tester_record(**changes):
+        args = dict(builder=builder, tester=tester)
+        args.update(changes)
+        record = verdict_record(verdict_key, SENTINEL, evidence, **args)
+        return pack([(verdict_key, 1, record)], signer=TESTER)[0]
+
     verdict_rows = [(verdict_key, 1, verdict_payload), (evidence_address, 5, evidence)]
     verdict, verdict_index = pack(verdict_rows, signer=TESTER)
     ephemeral_rows = [
@@ -266,10 +277,18 @@ def main():
         EMPTY_CATALOG=empty, BAD_SIGNATURE=bad_signature, BAD_BODY=valid[:24]+b"!"+valid[25:],
         BAD_OFFSET=bad_offset, BAD_KIND=bad_kind, BAD_ML_DSA=ml_dsa_only, BAD_COSIGNED=cosigned,
         BAD_ALGORITHM=unknown_alg, BAD_DOMAIN=wrong_domain, BAD_LEGACY=legacy,
+        BAD_EMPTY_AUTH=pack(rows, encode_auth=lambda _: auth_section([]))[0],
+        BAD_REPEAT_AUTH=pack(rows, encode_auth=lambda entries: auth_section(entries * 2))[0],
+        BAD_SHORT_AUTH=pack(rows, encode_auth=lambda entries: auth_section(entries)[:-1])[0],
+        BAD_EXTRA_AUTH=pack(rows, encode_auth=lambda entries: auth_section(entries) + bytes(1))[0],
         EPHEMERAL_VERDICT=ephemeral_verdict,
+        BAD_VERDICT_BASIS=tester_record(builders=[builder, builder]),
+        BAD_VERDICT_AXIOMS=tester_record(outcome=u32(2) + u64(2) + text(b"b") + text(b"a")),
+        BAD_VERDICT_SEALER=tester_record(tester=builder),
         WIDE_PACK=wide, ORPHAN=orphan, THIRD_PACK=third,
         WRITE_JWT=jwt(), READ_JWT=pull_request(42), OTHER_PR_JWT=pull_request(43),
-        BAD_PR_JWT=pull_request("4x2"),
+        BAD_PR_JWT=pull_request("4x2"), ZERO_PR_JWT=pull_request(0), PADDED_PR_JWT=pull_request("042"),
+        NO_IAT_JWT=jwt(iat=None), NO_SUB_JWT=jwt(sub=None), NO_EXP_JWT=jwt(exp=None),
         PR_MAIN_JWT=jwt(event_name="pull_request"), WRONG_AUD_JWT=jwt(aud="wrong"),
         WRONG_REPO_JWT=jwt(repository_id="18"), EXPIRED_JWT=jwt(exp=1),
         SKEW_JWT=jwt(nbf=1700000015, iat=1700000015),

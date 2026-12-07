@@ -7,16 +7,23 @@ pub type Limits: shareable + send {
     connection_state_bytes: u64,
 }
 
+pub type TesterTier: codec + key = Ephemeral | Sentinel | Release
+
+pub type TesterKey: send {
+    public: Bytes,
+    tier: TesterTier,
+}
+
 pub type Config: send {
     auth: authority.Policy,
     builders: List[Bytes],
-    trusted_testers: List[Bytes],
+    trusted_testers: List[TesterKey],
     http: std.http.Config,
     limits: Limits,
     retention: depot.Policy,
 }
 
-type SigningRole: key = Builder | Tester
+type SigningRole: key = Builder | Tester(TesterTier)
 
 type SigningKey: shareable + send {
     id: String,
@@ -60,12 +67,17 @@ fn segment(value: String) -> bool noalloc {
     true
 }
 
+// All segments have already passed the raw grammar.
+fn depot_space(space: String) -> bool noalloc {
+    space == "m" || std.string.starts_with(space, "e/")
+}
+
 // Paths are m/p/<sha256>, m/c/<key-id>/<scope>, e/<ns>/p/<sha256> and
 // e/<ns>/c/<key-id>/<scope>, where <ns> is one or more segments. Parsing the
 // raw path keeps percent-escapes out of the grammar: a bad segment is 400, a
 // well-formed path naming no object is 404.
 fn target(req: std.http.Request) -> Result[depot.Target, u16] {
-    if list.len(std.http.query(req)) != 0 {
+    if list.contains(std.http.target(req), b'?') {
         return Error(400)
     }
     let Some(raw) = string.view_utf8(std.http.path(req)) else {
@@ -74,48 +86,32 @@ fn target(req: std.http.Request) -> Result[depot.Target, u16] {
     let Some(after_root) = std.string.strip_prefix(raw, "/") else {
         return Error(400)
     }
-    let mut rest = after_root
-    let mut parts: List[String] = list.new()
-    loop {
-        let (part, more) = match std.string.split_once(rest, "/") {
-            Some((part, after)) => (part, Some(after)),
-            None => (rest, None),
-        }
+    let mut at = 0u64
+    while let Some((part, next)) = std.string.next_split(after_root, at, "/") {
         if !segment(part) {
             return Error(400)
         }
-        list.push(mut parts, string.from(part))
-        match more {
-            Some(after) => {
-                rest = after
-            },
-            None => break,
-        }
+        at = next
     }
-    let n = list.len(parts)
-    let (catalog, names) = if n >= 3 && parts[n - 2] == "p" && hash_path(parts[n - 1]) {
-        (false, 2u64)
-    } else if n >= 4 && parts[n - 3] == "c" && hash_path(parts[n - 2]) && hash_path(parts[n - 1]) {
-        (true, 3u64)
-    } else {
+    let Some((front, leaf)) = std.string.rsplit_once(after_root, "/") else {
         return Error(404)
     }
-    let mut namespace = "\(parts[0])/"
-    if parts[0] == "m" && n != names + 1 {
+    let Some((space, kind_or_owner)) = std.string.rsplit_once(front, "/") else {
         return Error(404)
     }
-    if parts[0] == "e" {
-        if n == names + 1 {
-            return Error(404)
-        }
-        for i in 1u64 .. n - names {
-            namespace = "\(namespace)\(parts[i])/"
-        }
+    if !hash_path(leaf) {
+        return Error(404)
     }
-    if catalog {
-        return Ok(CatalogPath(take namespace, clone(parts[n - 2]), clone(parts[n - 1])))
+    if kind_or_owner == "p" && depot_space(space) {
+        return Ok(PackPath("\(space)/", string.from(leaf)))
     }
-    Ok(PackPath(take namespace, clone(parts[n - 1])))
+    let Some((root, kind)) = std.string.rsplit_once(space, "/") else {
+        return Error(404)
+    }
+    if kind == "c" && depot_space(root) && hash_path(kind_or_owner) {
+        return Ok(CatalogPath("\(root)/", string.from(kind_or_owner), string.from(leaf)))
+    }
+    Error(404)
 }
 
 // T2 writes m/; every credential reads it. T1 reads and writes only the
@@ -177,7 +173,8 @@ fn verify_upload(keys: List[SigningKey], body: Bytes, path: depot.Target) -> Res
         if let Ok(take checked) = hpack.verify(body, key.public, catalog) {
             let forbidden = match key.role {
                 Builder => checked.verdict_tiers != 0,
-                Tester => checked.build_records,
+                Tester(ceiling) => checked.build_records || checked.unbound_verdict || (ceiling ==
+                    Ephemeral && tier == hpack.SENTINEL),
             } || checked.verdict_tiers & ~tier != 0
             if forbidden {
                 return Error(403)
@@ -416,18 +413,16 @@ fn oidc_configured(auth: authority.Policy) -> bool noalloc {
     }
 }
 
-fn admit(keys: List[Bytes], role: SigningRole, mut seen: std.set.Set[String], mut admitted: List[
+fn admit(key: Bytes, role: SigningRole, mut seen: std.set.Set[String], mut admitted: List[
     SigningKey]) -> Result[(), Error] {
-    for key in keys {
-        if list.len(key) != 32 || ed25519.weak_point(key) {
-            return Error(Configuration)
-        }
-        let id = hpack.builder_id(key)
-        if !std.set.insert(mut seen, clone(id)) {
-            return Error(Configuration)
-        }
-        list.push(mut admitted, SigningKey(id: take id, public: clone(key), role))
+    if list.len(key) != 32 || ed25519.weak_point(key) {
+        return Error(Configuration)
     }
+    let id = hpack.builder_id(key)
+    if !std.set.insert(mut seen, clone(id)) {
+        return Error(Configuration)
+    }
+    list.push(mut admitted, SigningKey(id: take id, public: clone(key), role))
     Ok(())
 }
 
@@ -445,9 +440,9 @@ pub fn serve(take listeners: List[Listener], take tls: std.https.Server, take db
         limits.server_bytes == 0 || limits.server_bytes < handler_total ||
         limits.connection_state_bytes == 0 || lanes < 2 || limits.upload_bytes < largest ||
         config.retention.collect_ms == 0 || config.retention.object_ms == 0 ||
-        config.retention.ephemeral_ttl_ms == 0 || config.auth.read_token == None &&
-        config.auth.write_token == None && !oidc_configured(config.auth) || (list.len(
-        config.builders) == 0 && list.len(config.trusted_testers) == 0) {
+        config.retention.ephemeral_ttl_ms == 0 || config.retention.ephemeral_ttl_ms > 604800000 ||
+        config.auth.read_token == None && config.auth.write_token == None && !oidc_configured(
+        config.auth) || (list.len(config.builders) == 0 && list.len(config.trusted_testers) == 0) {
         return Error(Configuration)
     }
     if let Some(token) = config.auth.read_token {
@@ -458,8 +453,12 @@ pub fn serve(take listeners: List[Listener], take tls: std.https.Server, take db
     let mut ids: std.set.Set[String] = std.set.new()
     let mut signing_keys: List[SigningKey] = list.with_capacity(list.len(config.builders) +
         list.len(config.trusted_testers))
-    admit(config.builders, Builder, mut ids, mut signing_keys)?
-    admit(config.trusted_testers, Tester, mut ids, mut signing_keys)?
+    for key in config.builders {
+        admit(key, Builder, mut ids, mut signing_keys)?
+    }
+    for tester in config.trusted_testers {
+        admit(tester.public, Tester(tester.tier), mut ids, mut signing_keys)?
+    }
     let storage = depot.open(take db, config.retention, random, clock) ?=> Store
     let (send_requests, receive_requests): (Sender[depot.Message], Receiver[depot.Message]) =
         channel.new(limits.queue)

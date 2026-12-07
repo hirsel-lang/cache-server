@@ -8,6 +8,11 @@ type OidcSettings: codec {
     write_ref: String,
 }
 
+type TesterSettings: codec {
+    key: String,
+    tier: String,
+}
+
 type Settings: codec {
     listen: String,
     backlog: u16,
@@ -23,7 +28,7 @@ type Settings: codec {
     store_share: u64,
     adopt_store: bool,
     builders: List[String],
-    trusted_testers: List[String],
+    trusted_testers: List[TesterSettings],
     oidc: Option[OidcSettings],
     static_read: bool,
     static_write: bool,
@@ -96,16 +101,12 @@ fn identity(cfg: Settings, directory: Dir, tls_key: Secret) -> Result[std.https.
     Ok(take server)
 }
 
-fn decode_keys(encoded_keys: List[String]) -> Result[List[Bytes], Exit] {
-    let mut keys: List[Bytes] = list.with_capacity(list.len(encoded_keys))
-    for encoded in encoded_keys {
-        let mut key: Bytes = list.new()
-        if !std.hex.decode(mut key, string.as_bytes(encoded)) || list.len(key) != 32 {
-            return Error(Exit(status: 64))
-        }
-        list.push(mut keys, take key)
+fn decode_key(encoded: String) -> Result[Bytes, Exit] {
+    let mut key: Bytes = list.new()
+    if !std.hex.decode(mut key, string.as_bytes(encoded)) || list.len(key) != 32 {
+        return Error(Exit(status: 64))
     }
-    Ok(take keys)
+    Ok(take key)
 }
 
 fn policy(cfg: Settings, directory: Dir, read: Secret, write: Secret) -> Result[place.Config,
@@ -134,8 +135,20 @@ fn policy(cfg: Settings, directory: Dir, read: Secret, write: Secret) -> Result[
     } else {
         None
     }
-    let builders = decode_keys(cfg.builders)?
-    let testers = decode_keys(cfg.trusted_testers)?
+    let mut builders: List[Bytes] = list.with_capacity(list.len(cfg.builders))
+    for key in cfg.builders {
+        list.push(mut builders, decode_key(key)?)
+    }
+    let mut testers: List[place.TesterKey] = list.with_capacity(list.len(cfg.trusted_testers))
+    for tester in cfg.trusted_testers {
+        let tier: place.TesterTier = match tester.tier {
+            "ephemeral" => Ephemeral,
+            "sentinel" => Sentinel,
+            "release" => Release,
+            _ => return Error(invalid),
+        }
+        list.push(mut testers, place.TesterKey(public: decode_key(tester.key)?, tier))
+    }
     let mut http = std.http.defaults()
     http.sockets_max = cfg.connections
     http.http_max = cfg.connections

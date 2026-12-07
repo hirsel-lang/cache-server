@@ -37,8 +37,11 @@ namespace the client claims. Any other access returns 403.
 A T1 client sets its cache namespace to `<repository_id>/<n>`. Test verdicts
 carry the tier of the namespace they are written to: `Sentinel` in `m/` and
 `Ephemeral` in `e/`. Any other verdict tier returns 403. Objects in `e/`
-expire `ephemeral_ttl_ms` (7 days is 604800000) after a catalog was saved or a pack was last
-listed. Reads refuse an expired object before collection reclaims it.
+expire `ephemeral_ttl_ms` after a catalog was saved or a pack was last uploaded or listed.
+Choose a positive interval of at most seven days (604800000 ms). Reads and write
+preconditions treat expired objects as absent even before collection. An expired pack must
+be uploaded again before another catalog can list it. Within a running server, retention
+continues to advance on the monotonic clock if the wall clock moves back.
 
 ## Running
 
@@ -66,9 +69,12 @@ contains the PEM chain with the leaf first. The object client takes
 for the objects@1 Store writer. Set `adopt_store` only when this server is
 authorized to take over the writer's existing claim.
 
-Set `builders` and `trusted_testers` to disjoint lists of Ed25519 public keys
-encoded as hexadecimal strings. Either list may be empty. Builders own
-artifact catalogs and trusted testers own test verdict catalogs. Clients use
+Set `builders` to a list of hexadecimal Ed25519 public keys. Each `trusted_testers`
+entry has the form `{"key":"<64 hex digits>","tier":"ephemeral"}`. Keys must be
+distinct across both lists. The tier (`ephemeral`, `sentinel` or `release`) is the highest
+trust granted to that key, independent of the HTTP credential. An ephemeral tester can never
+publish in `m/`. Either list may be empty. Builders own artifact catalogs and trusted testers
+own test verdict catalogs. Clients use
 the domain `hirsel.depot-verdict-scope.v2` for verdict catalogs. The Depot
 treats a scope as an opaque digest; the client binds it to its `host:` or
 `tool:` verify domain and namespace prefix. The Depot
@@ -86,7 +92,8 @@ to a file under the granted directory. Install each new JWKS by atomically
 replacing the file. The Depot rereads it at the configured interval and
 refuses OIDC tokens if the refreshed file is unavailable or invalid. It
 accepts RS256, ES256 and EdDSA with the corresponding JWK, and allows up to
-15 seconds of forward skew on `nbf` and `iat`. The workflow is the complete workflow path
+15 seconds of forward skew on `nbf` and `iat`. ID tokens must include a nonempty `sub`,
+`iat` and an unexpired `exp`. The workflow is the complete workflow path
 without its `@ref` suffix and `repository_id` is the numeric repository ID.
 A matching pull-request workflow is T1. Only a matching push on the configured
 ref is T2.

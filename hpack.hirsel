@@ -25,6 +25,7 @@ pub type Verified: send {
     index: u64,
     listings: List[Listing],
     build_records: bool,
+    unbound_verdict: bool,
     // One bit per TestVerdict tier: 1 << Local, Ephemeral, Sentinel or Release.
     verdict_tiers: u64,
 }
@@ -93,7 +94,7 @@ pub fn digest(b: Bytes) -> String {
     take out
 }
 
-pub fn builder_id(key: Bytes) -> String {
+fn signer_id(key: Bytes) -> Inline[u8, 32] {
     // ContentHash::of_parts length-frames the domain and the key as u64 LE.
     let domain = string.as_bytes("hirsel.builder-key.v1")
     let mut b: Bytes = list.with_capacity(16 + list.len(domain) + list.len(key))
@@ -101,7 +102,12 @@ pub fn builder_id(key: Bytes) -> String {
     list.append(mut b, domain)
     list.put_word_le(mut b, list.len(key))
     list.append(mut b, key)
-    digest(b)
+    std.sha256.hash(b)
+}
+
+pub fn builder_id(key: Bytes) -> String {
+    let id = signer_id(key)
+    name(bytebuf.view_inline(id, 0, 32), 0)
 }
 
 fn name(b: Bytes, at: u64) -> String {
@@ -224,18 +230,49 @@ fn counted(b: Bytes, mut cursor: u64, end: u64, rule: Text) -> Option[()] {
     Some(())
 }
 
-fn identities(b: Bytes, mut cursor: u64, end: u64) -> Option[()] {
+fn identities(b: Bytes, mut cursor: u64, end: u64) -> Option[u64] {
     let count = number(b, mut cursor, end, 8)?
+    let start = cursor
     if count > (end - cursor) / 32 {
         return None
     }
-    skip(mut cursor, end, count * 32)
+    for i in 1u64 .. count {
+        let at = start + 32 * i
+        if byte_order(b, at - 32, at, 32) >= 0 {
+            return None
+        }
+    }
+    cursor += count * 32
+    Some(start)
+}
+
+// Rust serializes BTreeMap and BTreeSet in strictly increasing UTF-8 byte order.
+fn ordered_texts(b: Bytes, mut c: u64, end: u64, witnesses: bool) -> Option[()] {
+    let count = number(b, mut c, end, 8)?
+    let mut prior: Option[(u64, u64)] = None
+    for _i in 0u64 .. count {
+        let field = c
+        counted(b, mut c, end, Any)?
+        let at = field + 8
+        let size = c - at
+        if let Some((last, length)) = prior {
+            let compared = byte_order(b, last, at, order.min(length, size))
+            if compared > 0 || (compared == 0 && length >= size) {
+                return None
+            }
+        }
+        prior = Some((at, size))
+        if witnesses {
+            skip(mut c, end, 8)?
+        }
+    }
+    Some(())
 }
 
 // The schema 3 verdict record in the compiler's fixed encoding: enum variants
 // are u32 indexes, strings and collections u64-counted, options a u8 tag. A
 // RECORD row that parses as one, keyed by its row name, is a TestVerdict.
-fn verdict_tier(b: Bytes, row: u64, at: u64, size: u64) -> Option[u64] {
+fn verdict_tier(b: Bytes, row: u64, at: u64, size: u64, signer: Bytes) -> Option[(u64, bool)] {
     let end = at + size
     let mut c = at
     if number(b, mut c, end, 4)? != 3 || end - c < 64 || byte_order(b, row + 8, c, 32) != 0 {
@@ -258,23 +295,23 @@ fn verdict_tier(b: Bytes, row: u64, at: u64, size: u64) -> Option[u64] {
         return None
     }
     skip(mut c, end, 8)?
-    for _i in 0u64 .. 3 {
-        identities(b, mut c, end)?
+    let _ = identities(b, mut c, end)?
+    let _ = identities(b, mut c, end)?
+    let mut tester = identities(b, mut c, end)?
+    let mut bound_signer = false
+    while tester < c {
+        if list.slice(b, tester, tester + 32) == signer {
+            bound_signer = true
+        }
+        tester += 32
     }
     match number(b, mut c, end, 4)? {
         0 => (),
         1 => {
             skip(mut c, end, 20)?
-            for _i in 0u64 .. number(b, mut c, end, 8)? {
-                counted(b, mut c, end, Any)?
-                skip(mut c, end, 8)?
-            }
+            ordered_texts(b, mut c, end, true)?
         },
-        2 => {
-            for _i in 0u64 .. number(b, mut c, end, 8)? {
-                counted(b, mut c, end, Any)?
-            }
-        },
+        2 => ordered_texts(b, mut c, end, false)?,
         3 => {
             counted(b, mut c, end, Filled)?
             match number(b, mut c, end, 1)? {
@@ -296,7 +333,7 @@ fn verdict_tier(b: Bytes, row: u64, at: u64, size: u64) -> Option[u64] {
     if c != end {
         return None
     }
-    Some(tier)
+    Some((tier, bound_signer))
 }
 
 pub fn verify(b: Bytes, key: Bytes, catalog: bool) -> Result[Verified, Error] {
@@ -326,7 +363,9 @@ pub fn verify(b: Bytes, key: Bytes, catalog: bool) -> Result[Verified, Error] {
     }
     verified_seal(b, key, index, index + hashes + rows * 32, tail)?
     let mut listings: List[Listing] = list.new()
+    let signer = signer_id(key)
     let mut build_records = false
+    let mut unbound_verdict = false
     let mut verdict_tiers = 0u64
     let mut bucket = 0u64
     let mut payload_end = HEAD
@@ -377,8 +416,10 @@ pub fn verify(b: Bytes, key: Bytes, catalog: bool) -> Result[Verified, Error] {
                 return Error(Digest)
             }
         } else if kind == RECORD {
-            if let Some(tier) = verdict_tier(b, row, at, stored) {
+            if let Some((tier, bound_signer)) = verdict_tier(b, row, at, stored,
+                bytebuf.view_inline(signer, 0, 32)) {
                 verdict_tiers |= 1u64 << tier
+                unbound_verdict = unbound_verdict || !bound_signer
             } else {
                 build_records = true
             }
@@ -395,5 +436,6 @@ pub fn verify(b: Bytes, key: Bytes, catalog: bool) -> Result[Verified, Error] {
         }
         bucket += 1
     }
-    Ok(Verified(digest: digest(b), index, listings: take listings, build_records, verdict_tiers))
+    Ok(Verified(digest: digest(b), index, listings: take listings, build_records, unbound_verdict,
+        verdict_tiers))
 }

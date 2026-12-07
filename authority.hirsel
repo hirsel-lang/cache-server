@@ -50,7 +50,7 @@ fn load_keys(source: KeyFile) -> Option[std.jwt.PublicKeys] waits {
 
 pub fn open_oidc(take issuer: String, take audience: String, take source: KeyFile,
     take workload: Workload) -> Option[Oidc] waits {
-    if !std.string.starts_with(issuer, "https://") || audience == "" || !digits(
+    if !std.string.starts_with(issuer, "https://") || audience == "" || !positive_id(
         workload.repository_id) || workload.workflow == "" || workload.write_ref == "" ||
         source.max_bytes == 0 || source.refresh_ms == 0 {
         return None
@@ -120,11 +120,7 @@ fn token_matches(tag: Inline[u8, 32], expected: Option[Inline[u8, 32]]) -> bool 
     let Some(value) = expected else {
         return false
     }
-    let mut different = 0u8
-    for i in 0u64 .. 32 {
-        different |= tag[i] ^ value[i]
-    }
-    different == 0u8
+    std.hmac.equal(bytebuf.view_inline(tag, 0, 32), bytebuf.view_inline(value, 0, 32))
 }
 
 fn claim(doc: std.json.Json, path: String) -> Option[String] {
@@ -136,8 +132,8 @@ fn claim(doc: std.json.Json, path: String) -> Option[String] {
     Some(string.from(text))
 }
 
-fn digits(text: String) -> bool noalloc {
-    if text == "" {
+fn positive_id(text: String) -> bool noalloc {
+    if text == "" || std.string.starts_with(text, "0") {
         return false
     }
     for b in string.as_bytes(text) {
@@ -152,7 +148,7 @@ fn digits(text: String) -> bool noalloc {
 fn pull_request(repository_id: String, ref: String) -> Option[Access] {
     let tail = std.string.strip_prefix(ref, "refs/pull/")?
     let number = std.string.strip_suffix(tail, "/merge")?
-    if !digits(number) {
+    if !positive_id(number) {
         return None
     }
     Some(Ephemeral("\(repository_id)/\(number)"))
@@ -177,7 +173,13 @@ fn oidc_access(policy: Oidc, raw: Bytes, r: Region, now: u64) -> Option[Access] 
     let Some(exp) = jwt.claims.exp else {
         return None
     }
-    if exp <= now_secs {
+    let Some(iat) = jwt.claims.iat else {
+        return None
+    }
+    let Some(subject) = view jwt.claims.sub else {
+        return None
+    }
+    if subject == "" || iat >= exp || exp <= now_secs {
         return None
     }
     let Ok(doc) = std.json.parse(r, jwt.claims.json) else {
