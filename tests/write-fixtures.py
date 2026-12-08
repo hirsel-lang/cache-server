@@ -262,6 +262,8 @@ def main():
         {"kty": "OKP", "crv": "Ed25519", "kid": "rotation-ed", "x": base64url(public(TESTER))},
     ]}
     source += "const ROTATED_JWKS: String = " + json.dumps(json.dumps(rotated_jwks)) + "\n"
+    both_keys = {"keys": jwks["keys"] + rotated_jwks["keys"][:1]}
+    source += "const TWO_KEY_JWKS: String = " + json.dumps(json.dumps(both_keys)) + "\n"
     at = 24
     for _name, kind, row in sorted(verdict_rows):
         label = "VERDICT" if kind == 1 else "EVIDENCE"
