@@ -427,13 +427,13 @@ fn span_or_full(range: Option[(u64, u64)], size: u64) -> (u64, u64) noalloc {
 }
 
 fn read_pack(d: Depot, name: String) -> Result[Option[Pack], Error] waits {
-    let reader = store.reader(d.db, 0) ?=> |_| Storage
+    let reader = store.reader(d.db) ?=> |_| Storage
     Ok(store.get(reader, store.snapshot(d.db), d.tables.packs, name) ?=> |_| Storage)
 }
 
 fn read_catalog(d: Depot, key: String, head: bool, want: std.http_range.Want, unchanged: Option[
     Bytes], if_range: Option[Bytes], now: u64) -> Result[Answer, Error] waits {
-    let reader = store.reader(d.db, 0) ?=> |_| Storage
+    let reader = store.reader(d.db) ?=> |_| Storage
     let Some(row) = store.get(reader, store.snapshot(d.db), d.tables.catalogs,
         key) ?=> |_| Storage else {
         return Ok(empty(404))
@@ -514,7 +514,7 @@ fn remove_pack(mut d: Depot, key: String, row: Pack) -> Result[(), Error] waits 
 }
 
 fn collect_catalogs(mut d: Depot, now: u64) -> Result[(), Error] waits {
-    let reader = store.reader(d.db, 0) ?=> |_| Storage
+    let reader = store.reader(d.db) ?=> |_| Storage
     let snap = store.snapshot(d.db)
     let mut catalogs = store.scan(reader, snap, d.tables.catalogs, Unbounded,
         Unbounded) ?=> |_| Storage
@@ -830,7 +830,7 @@ fn collect_pack(mut d: Depot, mut workers: List[Worker], mut cursor: Option[Stri
     let Some(index) = idle(workers) else {
         return Ok(false)
     }
-    let reader = store.reader(d.db, 0) ?=> |_| Storage
+    let reader = store.reader(d.db) ?=> |_| Storage
     // Reopen at the last claimed key on a fresh snapshot. A failed S3
     // erase keeps its charge and is retried in the next sweep.
     let start: store.Bound[String] = match cursor {

@@ -74,7 +74,7 @@ fn configuration(argv: Args, directory: Dir) -> Result[Settings, Exit] waits {
     }
     let mut input: Bytes = list.new()
     std.file.read_bounded(directory, mut input, path, config_limit) ?=> |_| invalid
-    let format: std.json.Format[Settings] = std.json.interop() ?=> |_| invalid
+    let format: std.json.Format[Settings] = std.json.interop(std.json.IgnoreUnknown) ?=> |_| invalid
     Ok(std.json.decode_typed(format, take input, config_limit) ?=> |_| invalid)
 }
 
@@ -227,7 +227,11 @@ fn serve(cfg: Settings, directory: Dir, net: Net, clock: Clock, random: Random, 
         list.push(mut packs, take client)
     }
     let lanes = s3.LaneConfig(requested_lanes: cfg.lanes, lane_bytes: cfg.lane_bytes)
-    let mut opening = store.writer_opening(Bucket(lanes), cfg.store_share, store.default_settings())
+    let mut opening = store.writer_opening(
+        Bucket(Lanes(lanes)),
+        cfg.store_share,
+        store.default_settings(),
+    )
     if cfg.adopt_store {
         let mut attempt: Bytes = list.with_capacity(16)
         host.random(random, mut attempt)

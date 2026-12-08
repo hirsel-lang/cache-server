@@ -176,7 +176,7 @@ fn serve(take job: Job) -> Result[(), place.Error] waits {
     let Job(listeners: take listeners, tls: take tls, bucket: _, bucket_time, settings, random,
         tasks, stop: take stop) = take job
     let lanes = s3.LaneConfig(requested_lanes: 1, lane_bytes: 1048576)
-    let opening = store.writer_opening(Bucket(lanes), 134217728, store.default_settings())
+    let opening = store.writer_opening(Bucket(Lanes(lanes)), 134217728, store.default_settings())
     let opened = match store.open_authority(tasks,
         store.object_authority(take ledger, "bucket", 30000), bucket_time, random, take opening) {
         Ok(take db) => take db,
