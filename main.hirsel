@@ -78,8 +78,11 @@ fn configuration(argv: Args, directory: Dir) -> Result[Settings, Exit] waits {
     Ok(std.json.decode_typed(format, take input, config_limit) ?=> |_| invalid)
 }
 
-fn identity(cfg: Settings, directory: Dir, tls_key: Secret) -> Result[std.https.Server,
-    Exit] waits {
+fn identity(
+    cfg: Settings,
+    directory: Dir,
+    tls_key: Secret,
+) -> Result[std.https.Server, Exit] waits {
     let invalid = Exit(status: 64)
     let mut bundle: Bytes = list.new()
     std.file.read_bounded(directory, mut bundle, cfg.certificates, cfg.config_bytes) ?=> |_| invalid
@@ -93,8 +96,14 @@ fn identity(cfg: Settings, directory: Dir, tls_key: Secret) -> Result[std.https.
         list.push(mut chain, take der)
     }
     let mut identities: List[std.https.Identity] = list.new()
-    list.push(mut identities, std.https.Identity(names: [clone(cfg.server_name)], chain: take chain,
-        key: secret.share(tls_key)))
+    list.push(
+        mut identities,
+        std.https.Identity(
+            names: [clone(cfg.server_name)],
+            chain: take chain,
+            key: secret.share(tls_key),
+        ),
+    )
     let Some(take server) = std.https.server(take identities) else {
         return Error(invalid)
     }
@@ -109,8 +118,12 @@ fn decode_key(encoded: String) -> Result[Bytes, Exit] {
     Ok(take key)
 }
 
-fn policy(cfg: Settings, directory: Dir, read: Secret, write: Secret) -> Result[place.Config,
-    Exit] waits {
+fn policy(
+    cfg: Settings,
+    directory: Dir,
+    read: Secret,
+    write: Secret,
+) -> Result[place.Config, Exit] waits {
     let invalid = Exit(status: 64)
     let reader = if cfg.static_read {
         Some(authority.token_tag(read) ?=> |_| invalid)
@@ -123,12 +136,25 @@ fn policy(cfg: Settings, directory: Dir, read: Secret, write: Secret) -> Result[
         None
     }
     let oidc = if let Some(o) = cfg.oidc {
-        let source = authority.KeyFile(directory, path: clone(o.jwks), max_bytes: cfg.config_bytes,
-            refresh_ms: o.jwks_refresh_ms)
-        let workload = authority.Workload(repository_id: clone(o.repository_id),
-            workflow: clone(o.workflow), write_ref: clone(o.write_ref))
-        let Some(take loaded) = authority.open_oidc(clone(o.issuer), clone(o.audience), take source,
-            take workload) else {
+        let source = authority.KeyFile(
+            directory,
+            path: clone(o.jwks),
+            max_bytes: cfg.config_bytes,
+            refresh_ms: o.jwks_refresh_ms,
+        )
+        let workload = authority.Workload(
+            repository_id: clone(o.repository_id),
+            workflow: clone(o.workflow),
+            write_ref: clone(o.write_ref),
+        )
+        let Some(
+            take loaded,
+        ) = authority.open_oidc(
+            clone(o.issuer),
+            clone(o.audience),
+            take source,
+            take workload,
+        ) else {
             return Error(invalid)
         }
         Some(take loaded)
@@ -155,27 +181,55 @@ fn policy(cfg: Settings, directory: Dir, read: Secret, write: Secret) -> Result[
     http.conns_max = cfg.connections
     http.ip_sockets_max = cfg.connections
     http.handler_bytes = cfg.handler_bytes
-    Ok(place.Config(auth: authority.Policy(read_token: reader, write_token: writer,
-        oidc: take oidc), builders: take builders, trusted_testers: take testers, http: take http,
-        limits: place.Limits(pack_bytes: cfg.pack_bytes, catalog_bytes: cfg.catalog_bytes,
-        queue: cfg.queue, upload_bytes: cfg.upload_bytes, server_bytes: cfg.server_bytes,
-        connection_state_bytes: cfg.connection_state_bytes), retention: depot.Policy(
-        max_bytes: cfg.ledger_bytes, catalog_budget: cfg.catalog_budget,
-        catalog_ttl_ms: cfg.catalog_ttl_ms, ephemeral_ttl_ms: cfg.ephemeral_ttl_ms,
-        orphan_grace_ms: cfg.orphan_grace_ms, collect_ms: cfg.collect_ms,
-        object_ms: cfg.object_ms)))
+    Ok(place.Config(
+        auth: authority.Policy(read_token: reader, write_token: writer, oidc: take oidc),
+        builders: take builders,
+        trusted_testers: take testers,
+        http: take http,
+        limits: place.Limits(
+            pack_bytes: cfg.pack_bytes,
+            catalog_bytes: cfg.catalog_bytes,
+            queue: cfg.queue,
+            upload_bytes: cfg.upload_bytes,
+            server_bytes: cfg.server_bytes,
+            connection_state_bytes: cfg.connection_state_bytes,
+        ),
+        retention: depot.Policy(
+            max_bytes: cfg.ledger_bytes,
+            catalog_budget: cfg.catalog_budget,
+            catalog_ttl_ms: cfg.catalog_ttl_ms,
+            ephemeral_ttl_ms: cfg.ephemeral_ttl_ms,
+            orphan_grace_ms: cfg.orphan_grace_ms,
+            collect_ms: cfg.collect_ms,
+            object_ms: cfg.object_ms,
+        ),
+    ))
 }
 
-fn open_client(cfg: Settings, net: Net, tasks: Tasks, clock: Clock, random: Random, key: Secret,
-    prefix: String, lane_count: u64) -> Result[s3.Client, Exit] waits {
-    let bucket = s3.Bucket(endpoint: clone(cfg.bucket_endpoint),
-        aws_region: clone(cfg.bucket_region), bucket: clone(cfg.bucket_name),
-        prefix: "\(cfg.bucket_prefix)/\(prefix)/", style: Path)
+fn open_client(
+    cfg: Settings,
+    net: Net,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    key: Secret,
+    prefix: String,
+    lane_count: u64,
+) -> Result[s3.Client, Exit] waits {
+    let bucket = s3.Bucket(
+        endpoint: clone(cfg.bucket_endpoint),
+        aws_region: clone(cfg.bucket_region),
+        bucket: clone(cfg.bucket_name),
+        prefix: "\(cfg.bucket_prefix)/\(prefix)/",
+        style: Path,
+    )
     let lanes = s3.LaneConfig(requested_lanes: lane_count, lane_bytes: cfg.lane_bytes)
     let credentials = std.cred.from_secret(clone(cfg.access_key_id), secret.share(key), "")
     let due = std.clock.deadline_after_ms(host.mono_ns(clock), cfg.object_ms)
-    Ok(s3.start(net, tasks, take bucket, take credentials, None, System, clock, random, lanes,
-        due) ?=> |_| Exit(status: 74))
+    Ok(
+        s3.start(net, tasks, take bucket, take credentials, None, System, clock, random, lanes, due)
+            ?=> |_| Exit(status: 74),
+    )
 }
 
 type StopBridge: send {
@@ -193,28 +247,73 @@ fn bridge(take source: StopBridge) waits {
     }
 }
 
-pub fn main(argv: Args, directory: Dir, net: Net, clock: Clock, random: Random, tasks: Tasks,
-    err: Stderr, process: Process, tls_key: Secret, object_key: Secret, read_token: Secret,
-    write_token: Secret) -> Result[(), Exit] waits {
+pub fn main(
+    argv: Args,
+    directory: Dir,
+    net: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+    process: Process,
+    tls_key: Secret,
+    object_key: Secret,
+    read_token: Secret,
+    write_token: Secret,
+) -> Result[(), Exit] waits {
     let cfg = configuration(argv, directory)?
-    runner.serve_main(process, err, tasks, scoped fn(take stop: Receiver[()]) -> Result[
-        runner.Ended, runner.MainError] waits {
-        serve(cfg, directory, net, clock, random, tasks, err, tls_key, object_key, read_token,
-            write_token, take stop) ?=> Usage
-        Ok(Stopped(None))
-    })
+    runner.serve_main(
+        process,
+        err,
+        tasks,
+        scoped fn(take stop: Receiver[()]) -> Result[runner.Ended, runner.MainError] waits {
+            serve(
+                cfg,
+                directory,
+                net,
+                clock,
+                random,
+                tasks,
+                err,
+                tls_key,
+                object_key,
+                read_token,
+                write_token,
+                take stop,
+            )
+                ?=> Usage
+            Ok(Stopped(None))
+        },
+    )
 }
 
-fn serve(cfg: Settings, directory: Dir, net: Net, clock: Clock, random: Random, tasks: Tasks,
-    err: Stderr, tls_key: Secret, object_key: Secret, read_token: Secret, write_token: Secret,
-    take signal: Receiver[()]) -> Result[(), Exit] waits {
+fn serve(
+    cfg: Settings,
+    directory: Dir,
+    net: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+    tls_key: Secret,
+    object_key: Secret,
+    read_token: Secret,
+    write_token: Secret,
+    take signal: Receiver[()],
+) -> Result[(), Exit] waits {
     let invalid = Exit(status: 64)
     let Some(handler_total) = int.checked_mul(cfg.connections, cfg.handler_bytes) else {
         return Error(invalid)
     }
-    if cfg.connections == 0 || cfg.server_bytes < handler_total || cfg.bucket_prefix == "" ||
-        cfg.object_ms == 0 || cfg.lanes < 2 || cfg.lane_bytes == 0 || cfg.config_bytes == 0 ||
-        cfg.store_share == 0 || !std.string.starts_with(cfg.bucket_endpoint, "https://") {
+    if cfg.connections == 0
+        || cfg.server_bytes < handler_total
+        || cfg.bucket_prefix == ""
+        || cfg.object_ms == 0
+        || cfg.lanes < 2
+        || cfg.lane_bytes == 0
+        || cfg.config_bytes == 0
+        || cfg.store_share == 0
+        || !std.string.starts_with(cfg.bucket_endpoint, "https://") {
         return Error(invalid)
     }
     let address = std.net.parse_addr(cfg.listen) ?=> |_| invalid
@@ -235,20 +334,44 @@ fn serve(cfg: Settings, directory: Dir, net: Net, clock: Clock, random: Random, 
     if cfg.adopt_store {
         let mut attempt: Bytes = list.with_capacity(16)
         host.random(random, mut attempt)
-        opening.claim_auth = Some(store.ClaimAuth(expect: None, expect_progress: None,
-            attempt: take attempt, class: Adopt))
+        opening
+            .claim_auth = Some(store.ClaimAuth(
+            expect: None,
+            expect_progress: None,
+            attempt: take attempt,
+            class: Adopt,
+        ))
     }
-    let db = store.open_authority(tasks,
-        store.object_authority(take metadata, "bucket", cfg.object_ms), clock, random,
-        take opening) ?=> |store.Refusal(..)| Exit(status: 74)
+    let db = store.open_authority(
+        tasks,
+        store.object_authority(take metadata, "bucket", cfg.object_ms),
+        clock,
+        random,
+        take opening,
+    )
+        ?=> |store.Refusal(..)| Exit(status: 74)
     let (take listener, _) = host.listen(net, address, cfg.backlog) ?=> |_| Exit(status: 74)
     let mut listeners: List[Listener] = list.new()
     list.push(mut listeners, take listener)
     let (to, stop): (Sender[u64], Receiver[u64]) = channel.new(1)
-    let mut timer = task.spawn(tasks, bytes 4096,
-        StopBridge(signal: take signal, deadline: take to, clock, drain_ms: cfg.drain_ms), bridge)
-    let ended = place.serve(take listeners, take server, take db, take packs, take settings, clock,
-        random, tasks, err, take stop)
+    let mut timer = task.spawn(
+        tasks,
+        bytes 4096,
+        StopBridge(signal: take signal, deadline: take to, clock, drain_ms: cfg.drain_ms),
+        bridge,
+    )
+    let ended = place.serve(
+        take listeners,
+        take server,
+        take db,
+        take packs,
+        take settings,
+        clock,
+        random,
+        tasks,
+        err,
+        take stop,
+    )
     task.cancel(mut timer)
     let _ = task.join(take timer)
     ended ?=> |_| Exit(status: 74)

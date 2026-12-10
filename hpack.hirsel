@@ -135,13 +135,13 @@ fn auth_layout(b: Bytes, auth: u64, tail: u64) -> Result[(), Error] {
         }
         let length = le(b, cursor + 40, 4)
         let padded = (length + 7) & ~7u64
-        if padded > tail - cursor - AUTH_ENTRY || !zero(b, cursor + AUTH_ENTRY + length, padded -
-            length) {
+        if padded > tail - cursor - AUTH_ENTRY
+            || !zero(b, cursor + AUTH_ENTRY + length, padded - length) {
             return Error(Layout)
         }
         if let Some(last) = previous {
-            if b[last] > b[cursor] || (b[last] == b[cursor] && byte_order(b, last + 8, cursor + 8,
-                32) >= 0) {
+            if b[last] > b[cursor]
+                || (b[last] == b[cursor] && byte_order(b, last + 8, cursor + 8, 32) >= 0) {
                 return Error(Layout)
             }
         }
@@ -181,14 +181,19 @@ fn verified_seal(b: Bytes, key: Bytes, index: u64, auth: u64, tail: u64) -> Resu
         cursor += AUTH_ENTRY + ((le(b, cursor + 40, 4) + 7) & ~7u64)
     }
     let entry = auth + 8
-    if le(b, auth, 4) != 1 || list.slice(b, entry + 8, entry + 40) != key || le(b, entry + 40, 4) !=
-        64 {
+    if le(b, auth, 4) != 1
+        || list.slice(b, entry + 8, entry + 40) != key
+        || le(b, entry + 40, 4) != 64 {
         return Error(Signature)
     }
     let mut message: Bytes = clone(b"hirsel.pack.v2\x00")
     list.extend(mut message, raw)
-    if ed25519.weak_point(key) || !ed25519.verify(key, message,
-        list.slice(b, entry + AUTH_ENTRY, entry + AUTH_ENTRY + 64)) {
+    if ed25519.weak_point(key)
+        || !ed25519.verify(
+            key,
+            message,
+            list.slice(b, entry + AUTH_ENTRY, entry + AUTH_ENTRY + 64),
+        ) {
         return Error(Signature)
     }
     Ok(())
@@ -220,8 +225,11 @@ fn counted(b: Bytes, mut cursor: u64, end: u64, rule: Text) -> Option[()] {
     if rule == Word {
         for i in at .. at + length {
             let c = b[i]
-            if !(c >= b'a' && c <= b'z') && !(c >= b'0' && c <= b'9') && c != b'.' && c != b'_' &&
-                c != b'-' {
+            if !(c >= b'a' && c <= b'z')
+                && !(c >= b'0' && c <= b'9')
+                && c != b'.'
+                && c != b'_'
+                && c != b'-' {
                 return None
             }
         }
@@ -338,8 +346,12 @@ fn verdict_tier(b: Bytes, row: u64, at: u64, size: u64, signer: Bytes) -> Option
 
 pub fn verify(b: Bytes, key: Bytes, catalog: bool) -> Result[Verified, Error] {
     let size = list.len(b)
-    if size < HEAD + TAIL || list.slice(b, 0, 8) != b"HIRSELPK" || le(b, 8, 4) != 2 || le(b, 12,
-        4) != 0 || le(b, 16, 4) != 5 || le(b, 20, 4) != 0 {
+    if size < HEAD + TAIL
+        || list.slice(b, 0, 8) != b"HIRSELPK"
+        || le(b, 8, 4) != 2
+        || le(b, 12, 4) != 0
+        || le(b, 16, 4) != 5
+        || le(b, 20, 4) != 0 {
         return Error(Layout)
     }
     let tail = size - TAIL
@@ -350,8 +362,12 @@ pub fn verify(b: Bytes, key: Bytes, catalog: bool) -> Result[Verified, Error] {
     let rows = le(b, tail + 8, 4)
     let origins = le(b, tail + 12, 4)
     let bits = le(b, tail + 16, 4)
-    if index < HEAD || index > tail || index % 8 != 0 || origins == 0 || origins > 65536 || bits !=
-        radix_bits(rows) {
+    if index < HEAD
+        || index > tail
+        || index % 8 != 0
+        || origins == 0
+        || origins > 65536
+        || bits != radix_bits(rows) {
         return Error(Layout)
     }
     let buckets = 1u64 << bits
@@ -375,9 +391,14 @@ pub fn verify(b: Bytes, key: Bytes, catalog: bool) -> Result[Verified, Error] {
         let origin = le(b, row + 2, 2)
         let at = le(b, row + 40, 8)
         let stored = le(b, row + 48, 4)
-        if b[row + 1] != 0u8 || origin >= origins || !zero(b, row + 4, 4) || at != payload_end ||
-            at > index || stored > index - at || stored != le(b, row + 52, 4) || (i != 0 &&
-            !ordered(b, row - ROW, row)) {
+        if b[row + 1] != 0u8
+            || origin >= origins
+            || !zero(b, row + 4, 4)
+            || at != payload_end
+            || at > index
+            || stored > index - at
+            || stored != le(b, row + 52, 4)
+            || (i != 0 && !ordered(b, row - ROW, row)) {
             return Error(Layout)
         }
         let padded = (stored + 7) & ~7u64
@@ -409,15 +430,18 @@ pub fn verify(b: Bytes, key: Bytes, catalog: bool) -> Result[Verified, Error] {
             if start < HEAD || start > listed_size || listed_size - start < TAIL {
                 return Error(Layout)
             }
-            list.push(mut listings,
-                Listing(name: name(b, row + 8), size: listed_size, index: start))
+            list.push(
+                mut listings,
+                Listing(name: name(b, row + 8), size: listed_size, index: start),
+            )
         } else if kind == BLOB {
             if byte_order(b, row + 8, hash_at, 32) != 0 {
                 return Error(Digest)
             }
         } else if kind == RECORD {
-            if let Some((tier, bound_signer)) = verdict_tier(b, row, at, stored,
-                bytebuf.view_inline(signer, 0, 32)) {
+            if let Some(
+                (tier, bound_signer),
+            ) = verdict_tier(b, row, at, stored, bytebuf.view_inline(signer, 0, 32)) {
                 verdict_tiers |= 1u64 << tier
                 unbound_verdict = unbound_verdict || !bound_signer
             } else {
@@ -436,6 +460,12 @@ pub fn verify(b: Bytes, key: Bytes, catalog: bool) -> Result[Verified, Error] {
         }
         bucket += 1
     }
-    Ok(Verified(digest: digest(b), index, listings: take listings, build_records, unbound_verdict,
-        verdict_tiers))
+    Ok(Verified(
+        digest: digest(b),
+        index,
+        listings: take listings,
+        build_records,
+        unbound_verdict,
+        verdict_tiers,
+    ))
 }

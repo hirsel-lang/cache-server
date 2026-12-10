@@ -1,6 +1,12 @@
 // Entry point compiled only by the cross-client proof.
-pub fn cross_server(net: Net, c: Clock, random: Random, tasks: Tasks, out: Stdout, input: Stdin) ->
-    Result[(), Exit] waits {
+pub fn cross_server(
+    net: Net,
+    c: Clock,
+    random: Random,
+    tasks: Tasks,
+    out: Stdout,
+    input: Stdin,
+) -> Result[(), Exit] waits {
     let harness = start_site(net, c, random, tasks)
     let mut roots = string.new()
     std.base64.encode_url(mut roots, harness.site.roots, false)

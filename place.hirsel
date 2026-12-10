@@ -59,8 +59,12 @@ fn segment(value: String) -> bool noalloc {
         return false
     }
     for b in string.as_bytes(value) {
-        if !(b >= b'0' && b <= b'9') && !(b >= b'a' && b <= b'z') && !(b >= b'A' && b <= b'Z') &&
-            b != b'.' && b != b'_' && b != b'-' {
+        if !(b >= b'0' && b <= b'9')
+            && !(b >= b'a' && b <= b'z')
+            && !(b >= b'A' && b <= b'Z')
+            && b != b'.'
+            && b != b'_'
+            && b != b'-' {
             return false
         }
     }
@@ -135,8 +139,9 @@ fn copy_header(req: std.http.Request, field: Bytes) -> Option[Bytes] {
 fn condition(req: std.http.Request, catalog: bool) -> Result[depot.Condition, u16] {
     let none = std.http.field(req, b"if-none-match")
     let prior = std.http.field(req, b"if-match")
-    if std.http.field_at(req, b"if-match", 1) != None || std.http.field_at(req, b"if-none-match",
-        1) != None || (none != None && prior != None) {
+    if std.http.field_at(req, b"if-match", 1) != None
+        || std.http.field_at(req, b"if-none-match", 1) != None
+        || (none != None && prior != None) {
         return Error(400)
     }
     if let Some(value) = none {
@@ -152,8 +157,11 @@ fn condition(req: std.http.Request, catalog: bool) -> Result[depot.Condition, u1
     Error(428)
 }
 
-fn verify_upload(keys: List[SigningKey], body: Bytes, path: depot.Target) -> Result[(String,
-    hpack.Verified), u16] {
+fn verify_upload(
+    keys: List[SigningKey],
+    body: Bytes,
+    path: depot.Target,
+) -> Result[(String, hpack.Verified), u16] {
     let catalog = match path {
         CatalogPath(_, _, _) => true,
         PackPath(_, _) => false,
@@ -173,9 +181,13 @@ fn verify_upload(keys: List[SigningKey], body: Bytes, path: depot.Target) -> Res
         if let Ok(take checked) = hpack.verify(body, key.public, catalog) {
             let forbidden = match key.role {
                 Builder => checked.verdict_tiers != 0,
-                Tester(ceiling) => checked.build_records || checked.unbound_verdict || (ceiling ==
-                    Ephemeral && tier == hpack.SENTINEL),
-            } || checked.verdict_tiers & ~tier != 0
+                Tester(
+                    ceiling,
+                ) => checked.build_records
+                    || checked.unbound_verdict
+                    || (ceiling == Ephemeral && tier == hpack.SENTINEL),
+            }
+                || checked.verdict_tiers & ~tier != 0
             if forbidden {
                 return Error(403)
             }
@@ -185,8 +197,13 @@ fn verify_upload(keys: List[SigningKey], body: Bytes, path: depot.Target) -> Res
     Error(422)
 }
 
-fn ingest(req: std.http.Request, mut wire: std.http.Responder, state: State,
-    take path: depot.Target, take slot: depot.UploadSlot) -> Result[depot.Query, u16] waits {
+fn ingest(
+    req: std.http.Request,
+    mut wire: std.http.Responder,
+    state: State,
+    take path: depot.Target,
+    take slot: depot.UploadSlot,
+) -> Result[depot.Query, u16] waits {
     let catalog = match path {
         CatalogPath(_, _, _) => true,
         PackPath(_, _) => false,
@@ -202,9 +219,12 @@ fn ingest(req: std.http.Request, mut wire: std.http.Responder, state: State,
     } else {
         max
     }
-    let mut body: Bytes = (bound bytes int.saturating_add(capacity, 7) {
-        list.with_capacity(capacity)
-    }) ?=> |_| 503u16
+    let mut body: Bytes = (
+        bound bytes int.saturating_add(capacity, 7) {
+            list.with_capacity(capacity)
+        }
+    )
+        ?=> |_| 503u16
     while list.len(body) < capacity {
         if (std.http.read(mut wire, mut body) ?=> |error| error.status) == 0 {
             break
@@ -239,17 +259,29 @@ fn next_chunk(mut download: Download) -> Result[Option[std.stream.Piece], ()] wa
         return Ok(None)
     }
     let chunk = order.min(depot.CHUNK_BYTES, download.length - download.offset)
-    let (to, from): (Sender[Result[std.stream.Slice, ()]], Receiver[Result[std.stream.Slice, ()]]) =
-        channel.new(1)
-    channel.send(download.pull,
-        std.stream.Read(offset: download.offset, length: chunk, reply: take to)) ?=> |_| ()
+    let (
+        to,
+        from,
+    ): (
+        Sender[Result[std.stream.Slice, ()]],
+        Receiver[Result[std.stream.Slice, ()]],
+    ) = channel.new(1)
+    channel.send(
+        download.pull,
+        std.stream.Read(offset: download.offset, length: chunk, reply: take to),
+    )
+        ?=> |_| ()
     let slice = (channel.receive(from) ?=> |_| ())?
     download.offset += std.stream.slice_len(slice)
     Ok(Some(Lent(take slice)))
 }
 
-fn fields(status: u16, size: u64, range: Option[(u64, u64)], tag: Option[String]) -> List[(Bytes,
-    Bytes)] {
+fn fields(
+    status: u16,
+    size: u64,
+    range: Option[(u64, u64)],
+    tag: Option[String],
+) -> List[(Bytes, Bytes)] {
     let mut result: List[(Bytes, Bytes)] = list.with_capacity(5)
     list.push(mut result, (b"cache-control", b"private, no-store"))
     if status == 401 {
@@ -270,21 +302,36 @@ fn fields(status: u16, size: u64, range: Option[(u64, u64)], tag: Option[String]
     take result
 }
 
-fn response(req: std.http.Request, take outcome: depot.Answer, head: bool) -> Result[
-    std.http.Outcome, std.http.HandlerError] {
-    let depot.Answer(status, size, range, tag: take tag, body: take body, stream: take stream) =
-        take outcome
+fn response(
+    req: std.http.Request,
+    take outcome: depot.Answer,
+    head: bool,
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let depot.Answer(
+        status,
+        size,
+        range,
+        tag: take tag,
+        body: take body,
+        stream: take stream,
+    ) = take outcome
     let headers = fields(status, size, range, tag)
     if let Some(take pull) = take stream {
         let length = match range {
             Some((lo, end)) => end - lo,
             None => size,
         }
-        let room = std.stream.Bounds(event_max: depot.CHUNK_BYTES, producer_bytes: PRODUCER_BYTES,
-            producer_steps: 1000000)
+        let room = std.stream.Bounds(
+            event_max: depot.CHUNK_BYTES,
+            producer_bytes: PRODUCER_BYTES,
+            producer_steps: 1000000,
+        )
         let driver = fn(take seed: std.stream.Seed, take reader: Sender[std.stream.Read]) waits {
-            std.stream.produce_pieces(take seed, Download(pull: take reader, offset: 0, length),
-                next_chunk)
+            std.stream.produce_pieces(
+                take seed,
+                Download(pull: take reader, offset: 0, length),
+                next_chunk,
+            )
         }
         let mut res = std.stream.spec_fixed(req, status, length, room, take pull, take driver)?
         for (name, value) in headers {
@@ -303,8 +350,12 @@ fn response(req: std.http.Request, take outcome: depot.Answer, head: bool) -> Re
     Ok(Reply(take res))
 }
 
-fn handle(req: std.http.Request, r: Region, mut wire: std.http.Responder, state: State) -> Result[
-    std.http.Outcome, std.http.HandlerError] waits {
+fn handle(
+    req: std.http.Request,
+    r: Region,
+    mut wire: std.http.Responder,
+    state: State,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let head = std.http.method(req) == b"HEAD"
     let write = std.http.method(req) == b"PUT"
     let Some(access) = authority.authenticate(state.auth, req, r, host.wall_ms(state.clock)) else {
@@ -331,8 +382,8 @@ fn handle(req: std.http.Request, r: Region, mut wire: std.http.Responder, state:
             Error(status) => return response(req, depot.empty(status), head),
         }
     } else {
-        let wanted: std.http_range.Want = if std.http.field_at(req, b"range", 1) != None ||
-            std.http.field_at(req, b"if-range", 1) != None {
+        let wanted: std.http_range.Want = if std.http.field_at(req, b"range", 1) != None
+            || std.http.field_at(req, b"if-range", 1) != None {
             Whole
         } else if let Some(raw) = std.http.field(req, b"range") {
             match std.http_range.parse_range(raw) {
@@ -342,8 +393,13 @@ fn handle(req: std.http.Request, r: Region, mut wire: std.http.Responder, state:
         } else {
             Whole
         }
-        Read(take path, head, wanted, copy_header(req, b"if-none-match"),
-            copy_header(req, b"if-range"))
+        Read(
+            take path,
+            head,
+            wanted,
+            copy_header(req, b"if-none-match"),
+            copy_header(req, b"if-range"),
+        )
     }
     let (to, back): (Sender[depot.Answer], Receiver[depot.Answer]) = channel.new(1)
     let request = depot.Request(query: take query, deadline, result: take to)
@@ -384,21 +440,49 @@ type Server: send {
 }
 
 fn serve_http(take job: Server) -> Result[(), Error] waits {
-    let Server(ingress: take ingress, clock, tasks, err, http: take http, routes: take router,
-        state: take state, connection_state_bytes, stop: take stop, shutdown: take shutdown) =
-        take job
-    let factory: scoped[view] fn() -> std.http.ConnectionPlan[State, ()] = fn() ->
-        std.http.ConnectionPlan[State, ()] {
-        let local = State(auth: authority.share(state.auth), signing_keys: clone(
-            state.signing_keys), output: channel.sender(state.output), clock,
-            limits: clone(state.limits))
+    let Server(
+        ingress: take ingress,
+        clock,
+        tasks,
+        err,
+        http: take http,
+        routes: take router,
+        state: take state,
+        connection_state_bytes,
+        stop: take stop,
+        shutdown: take shutdown,
+    ) = take job
+    let factory: scoped[view] fn() -> std.http.ConnectionPlan[
+        State,
+        (),
+    ] = fn() -> std.http.ConnectionPlan[State, ()] {
+        let local = State(
+            auth: authority.share(state.auth),
+            signing_keys: clone(state.signing_keys),
+            output: channel.sender(state.output),
+            clock,
+            limits: clone(state.limits),
+        )
         std.http.ConnectionPlan(state: take local, retire: None)
     }
-    std.http.serve_connection_ingress(take ingress, clock, tasks, err, take http, take router,
-        connection_state_bytes, factory, fn(_state: State, _end: std.http.RequestEnd) {}, fn(
-        _held: ()) -> bool {
-        false
-    }, fn(take _held: ()) {}, std.upgrade.no_session, Some(take stop)) ?=> Http
+    std.http.serve_connection_ingress(
+        take ingress,
+        clock,
+        tasks,
+        err,
+        take http,
+        take router,
+        connection_state_bytes,
+        factory,
+        fn(_state: State, _end: std.http.RequestEnd) {},
+        fn(_held: ()) -> bool {
+            false
+        },
+        fn(take _held: ()) {},
+        std.upgrade.no_session,
+        Some(take stop),
+    )
+        ?=> Http
     let _ = take shutdown
     Ok(())
 }
@@ -413,8 +497,12 @@ fn oidc_configured(auth: authority.Policy) -> bool noalloc {
     }
 }
 
-fn admit(key: Bytes, role: SigningRole, mut seen: std.set.Set[String], mut admitted: List[
-    SigningKey]) -> Result[(), Error] {
+fn admit(
+    key: Bytes,
+    role: SigningRole,
+    mut seen: std.set.Set[String],
+    mut admitted: List[SigningKey],
+) -> Result[(), Error] {
     if list.len(key) != 32 || ed25519.weak_point(key) {
         return Error(Configuration)
     }
@@ -426,9 +514,18 @@ fn admit(key: Bytes, role: SigningRole, mut seen: std.set.Set[String], mut admit
     Ok(())
 }
 
-pub fn serve(take listeners: List[Listener], take tls: std.https.Server, take db: store.Db,
-    take objects: List[s3.Client], take config: Config, clock: Clock, random: Random, tasks: Tasks,
-    err: Stderr, take stop: Receiver[u64]) -> Result[(), Error] waits {
+pub fn serve(
+    take listeners: List[Listener],
+    take tls: std.https.Server,
+    take db: store.Db,
+    take objects: List[s3.Client],
+    take config: Config,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+    take stop: Receiver[u64],
+) -> Result[(), Error] waits {
     let limits = config.limits
     let largest = order.max(limits.pack_bytes, limits.catalog_bytes)
     let lanes = list.len(objects)
@@ -436,13 +533,22 @@ pub fn serve(take listeners: List[Listener], take tls: std.https.Server, take db
     let Some(handler_total) = int.checked_mul(conns, config.http.handler_bytes) else {
         return Error(Configuration)
     }
-    if limits.pack_bytes == 0 || limits.catalog_bytes == 0 || limits.queue == 0 ||
-        limits.server_bytes == 0 || limits.server_bytes < handler_total ||
-        limits.connection_state_bytes == 0 || lanes < 2 || limits.upload_bytes < largest ||
-        config.retention.collect_ms == 0 || config.retention.object_ms == 0 ||
-        config.retention.ephemeral_ttl_ms == 0 || config.retention.ephemeral_ttl_ms > 604800000 ||
-        config.auth.read_token == None && config.auth.write_token == None && !oidc_configured(
-        config.auth) || (list.len(config.builders) == 0 && list.len(config.trusted_testers) == 0) {
+    if limits.pack_bytes == 0
+        || limits.catalog_bytes == 0
+        || limits.queue == 0
+        || limits.server_bytes == 0
+        || limits.server_bytes < handler_total
+        || limits.connection_state_bytes == 0
+        || lanes < 2
+        || limits.upload_bytes < largest
+        || config.retention.collect_ms == 0
+        || config.retention.object_ms == 0
+        || config.retention.ephemeral_ttl_ms == 0
+        || config.retention.ephemeral_ttl_ms > 604800000
+        || config.auth.read_token == None
+            && config.auth.write_token == None
+            && !oidc_configured(config.auth)
+        || (list.len(config.builders) == 0 && list.len(config.trusted_testers) == 0) {
         return Error(Configuration)
     }
     if let Some(token) = config.auth.read_token {
@@ -451,8 +557,9 @@ pub fn serve(take listeners: List[Listener], take tls: std.https.Server, take db
         }
     }
     let mut ids: std.set.Set[String] = std.set.new()
-    let mut signing_keys: List[SigningKey] = list.with_capacity(list.len(config.builders) +
-        list.len(config.trusted_testers))
+    let mut signing_keys: List[
+        SigningKey,
+    ] = list.with_capacity(list.len(config.builders) + list.len(config.trusted_testers))
     for key in config.builders {
         admit(key, Builder, mut ids, mut signing_keys)?
     }
@@ -460,11 +567,18 @@ pub fn serve(take listeners: List[Listener], take tls: std.https.Server, take db
         admit(tester.public, Tester(tester.tier), mut ids, mut signing_keys)?
     }
     let storage = depot.open(take db, config.retention, random, clock) ?=> Store
-    let (send_requests, receive_requests): (Sender[depot.Message], Receiver[depot.Message]) =
-        channel.new(limits.queue)
+    let (
+        send_requests,
+        receive_requests,
+    ): (Sender[depot.Message], Receiver[depot.Message]) = channel.new(limits.queue)
     let shutdown = depot.Shutdown(inbox: channel.sender(send_requests)) ?=> |_| Configuration
-    let state = State(auth: authority.share(config.auth), signing_keys: take signing_keys,
-        output: channel.sender(send_requests), clock, limits: clone(limits))
+    let state = State(
+        auth: authority.share(config.auth),
+        signing_keys: take signing_keys,
+        output: channel.sender(send_requests),
+        clock,
+        limits: clone(limits),
+    )
     let mut http: std.http.Config = clone(config.http)
     http.refuse_max = 0
     http.body_max = largest
@@ -472,10 +586,18 @@ pub fn serve(take listeners: List[Listener], take tls: std.https.Server, take db
     if http.heartbeat_ms == 0 {
         http.heartbeat_ms = http.write_ms
     }
-    let job = Server(ingress: TlsListeners(take listeners, std.https.terminator(take tls), None),
-        clock, tasks, err, http: take http, routes: make_routes()?, state: take state,
-        connection_state_bytes: limits.connection_state_bytes, stop: take stop,
-        shutdown: take shutdown)
+    let job = Server(
+        ingress: TlsListeners(take listeners, std.https.terminator(take tls), None),
+        clock,
+        tasks,
+        err,
+        http: take http,
+        routes: make_routes()?,
+        state: take state,
+        connection_state_bytes: limits.connection_state_bytes,
+        stop: take stop,
+        shutdown: take shutdown,
+    )
     let refresh = authority.start_refresh(config.auth, tasks, clock, err)
     let child = task.spawn(tasks, bytes limits.server_bytes, take job, serve_http)
     let mut clients: List[s3.Requests] = list.with_capacity(lanes)
@@ -485,8 +607,16 @@ pub fn serve(take listeners: List[Listener], take tls: std.https.Server, take db
         list.push(mut clients, take requests)
         list.push(mut workers, take lifetime)
     }
-    depot.run(take storage, take receive_requests, send_requests, take clients, limits.queue,
-        limits.upload_bytes / largest, tasks, err)
+    depot.run(
+        take storage,
+        take receive_requests,
+        send_requests,
+        take clients,
+        limits.queue,
+        limits.upload_bytes / largest,
+        tasks,
+        err,
+    )
     if let Some(take worker) = take refresh {
         let _ = std.task.cancel_join(take worker)
     }

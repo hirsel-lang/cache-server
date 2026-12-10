@@ -137,8 +137,11 @@ pub opaque type Depot {
 // or stop their leases aging. Persist wall-based times so restarts age them too.
 fn retention_now(mut d: Depot) -> u64 noalloc {
     let mono = host.mono_ns(d.clock) / 1000000
-    d.retention_ms = order.max(host.wall_ms(d.clock), int.saturating_add(d.retention_ms, mono -
-        d.mono_ms))
+    d
+        .retention_ms = order.max(
+        host.wall_ms(d.clock),
+        int.saturating_add(d.retention_ms, mono - d.mono_ms),
+    )
     d.mono_ms = mono
     d.retention_ms
 }
@@ -148,18 +151,30 @@ type Error: send = Storage | ConditionFailed | InvalidListing | Quota
 type Reservation: send = Reserved | Renewed | Duplicate | Abandoned(Pack)
 
 fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
-    let packs: store.TableDecl[String, Pack] = store.declare_table(mut d, "packs",
-        std.codec.key_string(), std.codec.of())?
-    let catalogs: store.TableDecl[String, Catalog] = store.declare_table(mut d, "catalogs",
-        std.codec.key_string(), std.codec.of())?
+    let packs: store.TableDecl[
+        String,
+        Pack,
+    ] = store.declare_table(mut d, "packs", std.codec.key_string(), std.codec.of())?
+    let catalogs: store.TableDecl[
+        String,
+        Catalog,
+    ] = store.declare_table(mut d, "catalogs", std.codec.key_string(), std.codec.of())?
     let admitted: store.Cell[u64] = store.declare_cell(mut d, "admitted_bytes", std.codec.of())?
     let catalog_bytes: store.Cell[u64] = store.declare_cell(mut d, "catalog_bytes", std.codec.of())?
-    Ok(Tables(packs: store.finish(mut d, take packs)?, catalogs: store.finish(mut d,
-        take catalogs)?, admitted: take admitted, catalog_bytes: take catalog_bytes))
+    Ok(Tables(
+        packs: store.finish(mut d, take packs)?,
+        catalogs: store.finish(mut d, take catalogs)?,
+        admitted: take admitted,
+        catalog_bytes: take catalog_bytes,
+    ))
 }
 
-pub fn open(take db: store.Db, policy: Policy, random: Random, clock: Clock) -> Result[Depot,
-    store.Error] waits {
+pub fn open(
+    take db: store.Db,
+    policy: Policy,
+    random: Random,
+    clock: Clock,
+) -> Result[Depot, store.Error] waits {
     let mut owned = take db
     let mode: store.Mode = if store.version(store.snapshot(owned)) == 0 {
         Migrate
@@ -170,12 +185,21 @@ pub fn open(take db: store.Db, policy: Policy, random: Random, clock: Clock) -> 
     let tables = schema(mut declaration)?
     let ticket = store.seal(mut owned, take declaration)?
     store.durable(mut owned, ticket)?
-    Ok(Depot(db: take owned, tables: take tables, policy: clone(policy), random, clock,
-        retention_ms: host.wall_ms(clock), mono_ms: host.mono_ns(clock) / 1000000))
+    Ok(Depot(
+        db: take owned,
+        tables: take tables,
+        policy: clone(policy),
+        random,
+        clock,
+        retention_ms: host.wall_ms(clock),
+        mono_ms: host.mono_ns(clock) / 1000000,
+    ))
 }
 
-fn settle[R](mut db: store.Db, take result: Result[store.Outcome[R, Error], store.Error]) -> Result[
-    R, Error] waits {
+fn settle[R](
+    mut db: store.Db,
+    take result: Result[store.Outcome[R, Error], store.Error],
+) -> Result[R, Error] waits {
     match take result {
         Ok(Committed(take done)) => {
             store.durable(mut db, done.ticket) ?=> |_| Storage
@@ -253,15 +277,24 @@ fn holds(condition: Condition, current: Option[String]) -> bool {
     }
 }
 
-fn reference(mut tx: store.Tx, t: Tables, listing: hpack.Listing, namespace: String,
-    builder: String, at_ms: u64, listing_ttl: Option[u64]) -> Result[(), Error] {
+fn reference(
+    mut tx: store.Tx,
+    t: Tables,
+    listing: hpack.Listing,
+    namespace: String,
+    builder: String,
+    at_ms: u64,
+    listing_ttl: Option[u64],
+) -> Result[(), Error] {
     let key = "\(namespace)\(listing.name)"
     let Some(take original) = store.fetch(tx, t.packs, key) ?=> |_| Storage else {
         return Error(InvalidListing)
     }
     let mut found = take original
-    if found.owner != builder || found.state != Ready || found.size != listing.size ||
-        found.index != listing.index {
+    if found.owner != builder
+        || found.state != Ready
+        || found.size != listing.size
+        || found.index != listing.index {
         return Error(InvalidListing)
     }
     if let Some(ttl) = listing_ttl {
@@ -284,8 +317,16 @@ fn reference(mut tx: store.Tx, t: Tables, listing: hpack.Listing, namespace: Str
     Ok(())
 }
 
-fn replace_catalog(mut tx: store.Tx, t: Tables, key: String, namespace: String, builder: String,
-    precondition: Condition, row: Catalog, policy: Policy) -> Result[(), Error] {
+fn replace_catalog(
+    mut tx: store.Tx,
+    t: Tables,
+    key: String,
+    namespace: String,
+    builder: String,
+    precondition: Condition,
+    row: Catalog,
+    policy: Policy,
+) -> Result[(), Error] {
     let ceiling = policy.catalog_budget
     let ttl = policy.ephemeral_ttl_ms
     let existing = store.fetch(tx, t.catalogs, key) ?=> |_| Storage
@@ -320,22 +361,29 @@ fn replace_catalog(mut tx: store.Tx, t: Tables, key: String, namespace: String, 
 }
 
 fn byte_count(tx: store.Tx, cell: store.Cell[u64]) -> Result[u64, Error] {
-    Ok(match store.cell_fetch(tx, cell) ?=> |_| Storage {
-        Some(value) => value,
-        None => 0u64,
-    })
+    Ok(
+        match store.cell_fetch(tx, cell) ?=> |_| Storage {
+            Some(value) => value,
+            None => 0u64,
+        },
+    )
 }
 
-fn reserve(mut tx: store.Tx, t: Tables, key: String, incoming: Pack, policy: Policy) -> Result[
-    Reservation, Error] {
+fn reserve(
+    mut tx: store.Tx,
+    t: Tables,
+    key: String,
+    incoming: Pack,
+    policy: Policy,
+) -> Result[Reservation, Error] {
     let ceiling = policy.max_bytes
     if let Some(take existing) = store.fetch(tx, t.packs, key) ?=> |_| Storage {
         let mut current = take existing
         if current.state != Ready {
             return Ok(Abandoned(take current))
         }
-        if current.owner == incoming.owner && lapsed(policy.ephemeral_ttl_ms, key, current.saved_ms,
-            incoming.saved_ms) {
+        if current.owner == incoming.owner
+            && lapsed(policy.ephemeral_ttl_ms, key, current.saved_ms, incoming.saved_ms) {
             // A verified re-upload creates the missing representation without a
             // second transfer. Keep references for catalog accounting until GC.
             current.saved_ms = incoming.saved_ms
@@ -343,8 +391,9 @@ fn reserve(mut tx: store.Tx, t: Tables, key: String, incoming: Pack, policy: Pol
             store.put(mut tx, t.packs, key, current) ?=> |_| Storage
             return Ok(Renewed)
         }
-        if current.owner == incoming.owner && current.references == 0 && current.unlisted_ms <
-            incoming.unlisted_ms {
+        if current.owner == incoming.owner
+            && current.references == 0
+            && current.unlisted_ms < incoming.unlisted_ms {
             current.unlisted_ms = incoming.unlisted_ms
             store.put(mut tx, t.packs, key, current) ?=> |_| Storage
         }
@@ -360,63 +409,115 @@ fn reserve(mut tx: store.Tx, t: Tables, key: String, incoming: Pack, policy: Pol
 }
 
 fn reserve_pack(mut d: Depot, path: String, pending: Pack) -> Result[Reservation, Error] waits {
-    let started = store.run(mut d.db, None, (store.copy_env(d.tables), clone(path), clone(pending),
-        clone(d.policy)), fn(mut tx: store.Tx, input: (Tables, String, Pack, Policy)) -> Result[
-        Reservation, Error] {
-        reserve(mut tx, input.0, input.1, input.2, input.3)
-    })
+    let started = store.run(
+        mut d.db,
+        None,
+        (store.copy_env(d.tables), clone(path), clone(pending), clone(d.policy)),
+        fn(mut tx: store.Tx, input: (Tables, String, Pack, Policy)) -> Result[Reservation, Error] {
+            reserve(mut tx, input.0, input.1, input.2, input.3)
+        },
+    )
     settle(mut d.db, take started)
 }
 
-fn pending_pack(d: Depot, builder: String, verified: hpack.Verified, size: u64, at_ms: u64) ->
-    Pack {
+fn pending_pack(
+    d: Depot,
+    builder: String,
+    verified: hpack.Verified,
+    size: u64,
+    at_ms: u64,
+) -> Pack {
     let mut entropy: Bytes = list.with_capacity(32)
     host.random(d.random, mut entropy)
     let id = hpack.digest(entropy)
-    Pack(owner: clone(builder), object: "packs/\(id)", size, index: verified.index, references: 0,
-        unlisted_ms: at_ms, saved_ms: at_ms, state: Staging)
+    Pack(
+        owner: clone(builder),
+        object: "packs/\(id)",
+        size,
+        index: verified.index,
+        references: 0,
+        unlisted_ms: at_ms,
+        saved_ms: at_ms,
+        state: Staging,
+    )
 }
 
 fn set_pack(mut d: Depot, path: String, row: Pack, state: PackState) -> Result[(), Error] waits {
     let mut next: Pack = clone(row)
     next.state = state
-    let committed = store.run(mut d.db, None, (store.copy_env(d.tables), clone(path), take next),
+    let committed = store.run(
+        mut d.db,
+        None,
+        (store.copy_env(d.tables), clone(path), take next),
         fn(mut tx: store.Tx, input: (Tables, String, Pack)) -> Result[(), Error] {
-        store.put(mut tx, input.0.packs, input.1, input.2) ?=> |_| Storage
-        Ok(())
-    })
+            store.put(mut tx, input.0.packs, input.1, input.2) ?=> |_| Storage
+            Ok(())
+        },
+    )
     settle(mut d.db, take committed)
 }
 
 fn created(path: String) -> Answer {
-    Answer(status: 201, size: 0, range: None, tag: Some(tagged(path)), body: list.new(),
-        stream: None)
+    Answer(
+        status: 201,
+        size: 0,
+        range: None,
+        tag: Some(tagged(path)),
+        body: list.new(),
+        stream: None,
+    )
 }
 
 pub fn empty(status: u16) -> Answer {
     Answer(status, size: 0, range: None, tag: None, body: list.new(), stream: None)
 }
 
-fn read_answer(size: u64, digest: String, head: bool, want: std.http_range.Want, unchanged: Option[
-    Bytes], if_range: Option[Bytes]) -> Answer {
+fn read_answer(
+    size: u64,
+    digest: String,
+    head: bool,
+    want: std.http_range.Want,
+    unchanged: Option[Bytes],
+    if_range: Option[Bytes],
+) -> Answer {
     let tag = tagged(digest)
     if let Some(value) = unchanged {
         if unchanged_tag(value, tag) {
-            return Answer(status: 304, size: 0, range: None, tag: Some(take tag), body: list.new(),
-                stream: None)
+            return Answer(
+                status: 304,
+                size: 0,
+                range: None,
+                tag: Some(take tag),
+                body: list.new(),
+                stream: None,
+            )
         }
     }
-    if head || want == Whole || (if_range != None && if_range != Some(clone(string.as_bytes(
-        tag)))) {
-        return Answer(status: 200, size, range: None, tag: Some(take tag), body: list.new(),
-            stream: None)
+    if head
+        || want == Whole
+        || (if_range != None && if_range != Some(clone(string.as_bytes(tag)))) {
+        return Answer(
+            status: 200,
+            size,
+            range: None,
+            tag: Some(take tag),
+            body: list.new(),
+            stream: None,
+        )
     }
     let span = std.http_range.range_span(want, size)
-    Answer(status: if span == None {
-        416u16
-    } else {
-        206u16
-    }, size, range: span, tag: Some(take tag), body: list.new(), stream: None)
+    Answer(
+        status: if span == None {
+            416u16
+        } else {
+            206u16
+        },
+        size,
+        range: span,
+        tag: Some(take tag),
+        body: list.new(),
+        stream: None,
+    )
 }
 
 fn span_or_full(range: Option[(u64, u64)], size: u64) -> (u64, u64) noalloc {
@@ -431,11 +532,19 @@ fn read_pack(d: Depot, name: String) -> Result[Option[Pack], Error] waits {
     Ok(store.get(reader, store.snapshot(d.db), d.tables.packs, name) ?=> |_| Storage)
 }
 
-fn read_catalog(d: Depot, key: String, head: bool, want: std.http_range.Want, unchanged: Option[
-    Bytes], if_range: Option[Bytes], now: u64) -> Result[Answer, Error] waits {
+fn read_catalog(
+    d: Depot,
+    key: String,
+    head: bool,
+    want: std.http_range.Want,
+    unchanged: Option[Bytes],
+    if_range: Option[Bytes],
+    now: u64,
+) -> Result[Answer, Error] waits {
     let reader = store.reader(d.db) ?=> |_| Storage
-    let Some(row) = store.get(reader, store.snapshot(d.db), d.tables.catalogs,
-        key) ?=> |_| Storage else {
+    let Some(
+        row,
+    ) = store.get(reader, store.snapshot(d.db), d.tables.catalogs, key) ?=> |_| Storage else {
         return Ok(empty(404))
     }
     if lapsed(d.policy.ephemeral_ttl_ms, key, row.saved_ms, now) {
@@ -449,18 +558,39 @@ fn read_catalog(d: Depot, key: String, head: bool, want: std.http_range.Want, un
     Ok(take answer)
 }
 
-fn put_catalog(mut d: Depot, take namespace: String, take builder: String, scope: String,
-    take condition: Condition, take verified: hpack.Verified, take body: Bytes, now: u64) -> Result[
-    Answer, Error] waits {
+fn put_catalog(
+    mut d: Depot,
+    take namespace: String,
+    take builder: String,
+    scope: String,
+    take condition: Condition,
+    take verified: hpack.Verified,
+    take body: Bytes,
+    now: u64,
+) -> Result[Answer, Error] waits {
     let answer = created(verified.digest)
     let hpack.Verified(digest: take digest, listings: take listings, ..) = take verified
     let row = Catalog(digest: take digest, saved_ms: now, body: take body, entries: take listings)
     let key = catalog_key(namespace, builder, scope)
-    let change = store.run(mut d.db, None, (store.copy_env(d.tables), take key, take namespace,
-        take builder, take condition, take row, clone(d.policy)), fn(mut tx: store.Tx, input: (
-        Tables, String, String, String, Condition, Catalog, Policy)) -> Result[(), Error] {
-        replace_catalog(mut tx, input.0, input.1, input.2, input.3, input.4, input.5, input.6)
-    })
+    let change = store.run(
+        mut d.db,
+        None,
+        (
+            store.copy_env(d.tables),
+            take key,
+            take namespace,
+            take builder,
+            take condition,
+            take row,
+            clone(d.policy),
+        ),
+        fn(
+            mut tx: store.Tx,
+            input: (Tables, String, String, String, Condition, Catalog, Policy),
+        ) -> Result[(), Error] {
+            replace_catalog(mut tx, input.0, input.1, input.2, input.3, input.4, input.5, input.6)
+        },
+    )
     settle(mut d.db, take change)?
     Ok(take answer)
 }
@@ -482,42 +612,49 @@ fn expire(mut d: Depot, key: String, now: u64) -> Result[(), Error] waits {
     }
     let namespace = "\(space)/"
     let builder = string.from(id)
-    let expired = store.run(mut d.db, None, (store.copy_env(d.tables), clone(key), take namespace,
-        take builder, now), fn(mut tx: store.Tx, input: (Tables, String, String, String, u64)) ->
-        Result[(), Error] {
-        let Some(row) = store.fetch(tx, input.0.catalogs, input.1) ?=> |_| Storage else {
-            return Ok(())
-        }
-        for entry in row.entries {
-            reference(mut tx, input.0, entry, input.2, input.3, input.4, None)?
-        }
-        let total = byte_count(tx, input.0.catalog_bytes)?
-        let size = list.len(row.body)
-        assert(total >= size)
-        store.cell_set(mut tx, input.0.catalog_bytes, total - size) ?=> |_| Storage
-        let _ = store.delete(mut tx, input.0.catalogs, input.1) ?=> |_| Storage
-        Ok(())
-    })
+    let expired = store.run(
+        mut d.db,
+        None,
+        (store.copy_env(d.tables), clone(key), take namespace, take builder, now),
+        fn(mut tx: store.Tx, input: (Tables, String, String, String, u64)) -> Result[(), Error] {
+            let Some(row) = store.fetch(tx, input.0.catalogs, input.1) ?=> |_| Storage else {
+                return Ok(())
+            }
+            for entry in row.entries {
+                reference(mut tx, input.0, entry, input.2, input.3, input.4, None)?
+            }
+            let total = byte_count(tx, input.0.catalog_bytes)?
+            let size = list.len(row.body)
+            assert(total >= size)
+            store.cell_set(mut tx, input.0.catalog_bytes, total - size) ?=> |_| Storage
+            let _ = store.delete(mut tx, input.0.catalogs, input.1) ?=> |_| Storage
+            Ok(())
+        },
+    )
     settle(mut d.db, take expired)
 }
 
 fn remove_pack(mut d: Depot, key: String, row: Pack) -> Result[(), Error] waits {
-    let removed = store.run(mut d.db, None, (store.copy_env(d.tables), clone(key), row.size), fn(
-        mut tx: store.Tx, input: (Tables, String, u64)) -> Result[(), Error] {
-        let total = byte_count(tx, input.0.admitted)?
-        assert(total >= input.2)
-        store.cell_set(mut tx, input.0.admitted, total - input.2) ?=> |_| Storage
-        let _ = store.delete(mut tx, input.0.packs, input.1) ?=> |_| Storage
-        Ok(())
-    })
+    let removed = store.run(
+        mut d.db,
+        None,
+        (store.copy_env(d.tables), clone(key), row.size),
+        fn(mut tx: store.Tx, input: (Tables, String, u64)) -> Result[(), Error] {
+            let total = byte_count(tx, input.0.admitted)?
+            assert(total >= input.2)
+            store.cell_set(mut tx, input.0.admitted, total - input.2) ?=> |_| Storage
+            let _ = store.delete(mut tx, input.0.packs, input.1) ?=> |_| Storage
+            Ok(())
+        },
+    )
     settle(mut d.db, take removed)
 }
 
 fn collect_catalogs(mut d: Depot, now: u64) -> Result[(), Error] waits {
     let reader = store.reader(d.db) ?=> |_| Storage
     let snap = store.snapshot(d.db)
-    let mut catalogs = store.scan(reader, snap, d.tables.catalogs, Unbounded,
-        Unbounded) ?=> |_| Storage
+    let mut catalogs = store.scan(reader, snap, d.tables.catalogs, Unbounded, Unbounded)
+        ?=> |_| Storage
     let mut candidates: List[(u64, String, u64)] = list.new()
     let mut catalog_bytes = 0u64
     while let Some((take key, take row)) = store.next(reader, mut catalogs) ?=> |_| Storage {
@@ -528,16 +665,19 @@ fn collect_catalogs(mut d: Depot, now: u64) -> Result[(), Error] waits {
         catalog_bytes = total
         list.push(mut candidates, (row.saved_ms, take key, size))
     }
-    std.list.sort(mut candidates, fn(a: (u64, String, u64), b: (u64, String, u64)) -> Order {
-        if a.0 == b.0 {
-            order.compare(a.1, b.1)
-        } else {
-            order.compare(a.0, b.0)
-        }
-    })
+    std.list.sort(
+        mut candidates,
+        fn(a: (u64, String, u64), b: (u64, String, u64)) -> Order {
+            if a.0 == b.0 {
+                order.compare(a.1, b.1)
+            } else {
+                order.compare(a.0, b.0)
+            }
+        },
+    )
     for candidate in candidates {
-        if age(now, candidate.0) < catalog_ttl(d.policy, candidate.1) && catalog_bytes <=
-            d.policy.catalog_budget {
+        if age(now, candidate.0) < catalog_ttl(d.policy, candidate.1)
+            && catalog_bytes <= d.policy.catalog_budget {
             continue
         }
         expire(mut d, candidate.1, now)?
@@ -548,8 +688,15 @@ fn collect_catalogs(mut d: Depot, now: u64) -> Result[(), Error] waits {
 
 pub const CHUNK_BYTES: u64 = 8192
 
-fn stream_pack(opener: s3.Opener, key: String, take prepared: Answer, deadline: u64, reply: Sender[
-    Answer], clock: Clock, request_deadline: u64) waits {
+fn stream_pack(
+    opener: s3.Opener,
+    key: String,
+    take prepared: Answer,
+    deadline: u64,
+    reply: Sender[Answer],
+    clock: Clock,
+    request_deadline: u64,
+) waits {
     let mut answer = take prepared
     let (lo, end) = span_or_full(answer.range, answer.size)
     let want: std.http_range.Want = if answer.range == None {
@@ -561,8 +708,10 @@ fn stream_pack(opener: s3.Opener, key: String, take prepared: Answer, deadline: 
         let _ = channel.try_send(reply, empty(503))
         return
     }
-    if part.status != answer.status || part.size != answer.size || part.first != lo || part.end !=
-        end {
+    if part.status != answer.status
+        || part.size != answer.size
+        || part.first != lo
+        || part.end != end {
         let _ = channel.try_send(reply, empty(503))
         return
     }
@@ -613,10 +762,17 @@ fn erase(mut client: s3.Client, key: String, object_ms: u64) -> TransferResult w
 }
 
 fn worker(take work: Work) waits {
-    let Work(index, client: take requests, mailbox: take inbox, finished: take finished,
-        wake: take wake, object_ms, clock) = take work
-    let notified = result.unwrap(
-        WorkerExit(notify: channel.sender(finished), wake: channel.sender(wake)))
+    let Work(
+        index,
+        client: take requests,
+        mailbox: take inbox,
+        finished: take finished,
+        wake: take wake,
+        object_ms,
+        clock,
+    ) = take work
+    let notified = result
+        .unwrap(WorkerExit(notify: channel.sender(finished), wake: channel.sender(wake)))
     let mut client = s3.attach(take requests, None)
     let opener = s3.opener(client)
     while let Ok(take job) = channel.receive(inbox) {
@@ -687,8 +843,11 @@ fn dispatch(mut slot: Worker, take status: Active, take job: Transfer) {
     slot.active = Some(take status)
 }
 
-fn service(mut d: Depot, mut workers: List[Worker], take request: Request) -> Option[
-    Request] waits {
+fn service(
+    mut d: Depot,
+    mut workers: List[Worker],
+    take request: Request,
+) -> Option[Request] waits {
     let Request(query: take query, deadline, result: take reply) = take request
     let now = host.mono_ns(d.clock)
     if now >= deadline {
@@ -701,8 +860,10 @@ fn service(mut d: Depot, mut workers: List[Worker], take request: Request) -> Op
         Read(PackPath(take namespace, take name), head, want, take unchanged, take if_range) => {
             let key = "\(namespace)\(name)"
             let row = match read_pack(d, key) {
-                Ok(Some(take row)) if row.state == Ready && !lapsed(d.policy.ephemeral_ttl_ms, key,
-                    row.saved_ms, at_ms) => take row,
+                Ok(
+                    Some(take row),
+                ) if row.state == Ready
+                    && !lapsed(d.policy.ephemeral_ttl_ms, key, row.saved_ms, at_ms) => take row,
                 Ok(_) => {
                     send_answer(reply, Ok(empty(404)))
                     return None
@@ -718,21 +879,40 @@ fn service(mut d: Depot, mut workers: List[Worker], take request: Request) -> Op
                 return None
             }
             let Some(index) = idle(workers) else {
-                let read = Read(PackPath(take namespace, take name), head, want, take unchanged,
-                    take if_range)
+                let read = Read(
+                    PackPath(take namespace, take name),
+                    head,
+                    want,
+                    take unchanged,
+                    take if_range,
+                )
                 return Some(Request(query: take read, deadline, result: take reply))
             }
             let Pack(object: take object, ..) = take row
-            dispatch(mut workers[index], Reading(take key),
-                Download(take object, take info, take reply, budget, deadline))
+            dispatch(
+                mut workers[index],
+                Reading(take key),
+                Download(take object, take info, take reply, budget, deadline),
+            )
         },
-        Read(CatalogPath(take namespace, take builder, take scope), head, want, take unchanged,
-            take if_range) => {
+        Read(
+            CatalogPath(take namespace, take builder, take scope),
+            head,
+            want,
+            take unchanged,
+            take if_range,
+        ) => {
             let key = catalog_key(namespace, builder, scope)
             send_answer(reply, read_catalog(d, key, head, want, unchanged, if_range, at_ms))
         },
-        Upload(PackPath(take namespace, take name), Absent, take builder, take verified, take body,
-            take slot) => {
+        Upload(
+            PackPath(take namespace, take name),
+            Absent,
+            take builder,
+            take verified,
+            take body,
+            take slot,
+        ) => {
             if verified.digest != name {
                 send_answer(reply, Error(InvalidListing))
                 return None
@@ -744,34 +924,69 @@ fn service(mut d: Depot, mut workers: List[Worker], take request: Request) -> Op
                 idle(workers)
             }
             let Some(index) = available else {
-                let upload = Upload(PackPath(take namespace, take name), Absent, take builder,
-                    take verified, take body, take slot)
+                let upload = Upload(
+                    PackPath(take namespace, take name),
+                    Absent,
+                    take builder,
+                    take verified,
+                    take body,
+                    take slot,
+                )
                 return Some(Request(query: take upload, deadline, result: take reply))
             }
             let pending = pending_pack(d, builder, verified, list.len(body), at_ms)
             match reserve_pack(mut d, key, pending) {
                 Ok(Reserved) => {
                     let object: String = clone(pending.object)
-                    dispatch(mut workers[index], Writing(take key, take pending, take reply),
-                        Put(take object, take body, take slot, budget))
+                    dispatch(
+                        mut workers[index],
+                        Writing(take key, take pending, take reply),
+                        Put(take object, take body, take slot, budget),
+                    )
                 },
                 Ok(Abandoned(take row)) => {
                     let object: String = clone(row.object)
-                    let upload = Upload(PackPath(take namespace, take name), Absent, take builder,
-                        take verified, take body, take slot)
+                    let upload = Upload(
+                        PackPath(take namespace, take name),
+                        Absent,
+                        take builder,
+                        take verified,
+                        take body,
+                        take slot,
+                    )
                     let retry = Request(query: take upload, deadline, result: take reply)
-                    dispatch(mut workers[index], Removing(take key, take row, Some(take retry)),
-                        EraseObject(take object))
+                    dispatch(
+                        mut workers[index],
+                        Removing(take key, take row, Some(take retry)),
+                        EraseObject(take object),
+                    )
                 },
                 Ok(Renewed) => send_answer(reply, Ok(created(name))),
                 Ok(Duplicate) => send_answer(reply, Error(ConditionFailed)),
                 Error(e) => send_answer(reply, Error(e)),
             }
         },
-        Upload(CatalogPath(take namespace, take builder, take scope), take condition, _,
-            take verified, take body, take slot) => {
-            send_answer(reply, put_catalog(mut d, take namespace, take builder, scope,
-                take condition, take verified, take body, at_ms))
+        Upload(
+            CatalogPath(take namespace, take builder, take scope),
+            take condition,
+            _,
+            take verified,
+            take body,
+            take slot,
+        ) => {
+            send_answer(
+                reply,
+                put_catalog(
+                    mut d,
+                    take namespace,
+                    take builder,
+                    scope,
+                    take condition,
+                    take verified,
+                    take body,
+                    at_ms,
+                ),
+            )
             let _ = take slot
         },
         _ => send_answer(reply, Error(ConditionFailed)),
@@ -779,8 +994,12 @@ fn service(mut d: Depot, mut workers: List[Worker], take request: Request) -> Op
     None
 }
 
-fn complete(mut d: Depot, take active: Active, outcome: TransferResult, err: Stderr) -> Option[
-    Request] waits {
+fn complete(
+    mut d: Depot,
+    take active: Active,
+    outcome: TransferResult,
+    err: Stderr,
+) -> Option[Request] waits {
     match take active {
         Reading(_) => None,
         Writing(take key, take row, take reply) => {
@@ -825,8 +1044,12 @@ fn complete(mut d: Depot, take active: Active, outcome: TransferResult, err: Std
     }
 }
 
-fn collect_pack(mut d: Depot, mut workers: List[Worker], mut cursor: Option[String], now: u64) ->
-    Result[bool, Error] waits {
+fn collect_pack(
+    mut d: Depot,
+    mut workers: List[Worker],
+    mut cursor: Option[String],
+    now: u64,
+) -> Result[bool, Error] waits {
     let Some(index) = idle(workers) else {
         return Ok(false)
     }
@@ -837,28 +1060,39 @@ fn collect_pack(mut d: Depot, mut workers: List[Worker], mut cursor: Option[Stri
         Some(last) => Excluded(clone(last)),
         None => Unbounded,
     }
-    let mut packs = store.scan(reader, store.snapshot(d.db), d.tables.packs, start,
-        Unbounded) ?=> |_| Storage
+    let mut packs = store.scan(reader, store.snapshot(d.db), d.tables.packs, start, Unbounded)
+        ?=> |_| Storage
     while let Some((take key, take row)) = store.next(reader, mut packs) ?=> |_| Storage {
         // The refreshed snapshot may hold a pack saved after this sweep started.
-        let expired = now >= row.saved_ms && lapsed(d.policy.ephemeral_ttl_ms, key, row.saved_ms,
-            now)
-        let orphan = row.references == 0 && (expired || age(now, row.unlisted_ms) >=
-            d.policy.orphan_grace_ms)
+        let expired = now >= row.saved_ms
+            && lapsed(d.policy.ephemeral_ttl_ms, key, row.saved_ms, now)
+        let orphan = row.references == 0
+            && (expired || age(now, row.unlisted_ms) >= d.policy.orphan_grace_ms)
         if !busy(workers, key, true) && (row.state == Retired || orphan) {
             set_pack(mut d, key, row, Retired)?
             cursor = Some(clone(key))
             let object: String = clone(row.object)
-            dispatch(mut workers[index], Removing(take key, take row, None),
-                EraseObject(take object))
+            dispatch(
+                mut workers[index],
+                Removing(take key, take row, None),
+                EraseObject(take object),
+            )
             return Ok(false)
         }
     }
     Ok(true)
 }
 
-pub fn run(take depot: Depot, take requests: Receiver[Message], inbox: Sender[Message],
-    take clients: List[s3.Requests], queue: u64, uploads: u64, tasks: Tasks, err: Stderr) waits {
+pub fn run(
+    take depot: Depot,
+    take requests: Receiver[Message],
+    inbox: Sender[Message],
+    take clients: List[s3.Requests],
+    queue: u64,
+    uploads: u64,
+    tasks: Tasks,
+    err: Stderr,
+) waits {
     let mut d = take depot
     let (returned, permits): (Sender[()], Receiver[()]) = channel.new(uploads)
     for _i in 0u64 .. uploads {
@@ -866,14 +1100,22 @@ pub fn run(take depot: Depot, take requests: Receiver[Message], inbox: Sender[Me
     }
     // Each worker can report at most one completion before we give it more work,
     // plus one notice if it stops unexpectedly.
-    let (done, completed): (Sender[TransferEvent], Receiver[TransferEvent]) = channel.new(
-        list.len(clients) * 2)
+    let (
+        done,
+        completed,
+    ): (Sender[TransferEvent], Receiver[TransferEvent]) = channel.new(list.len(clients) * 2)
     let mut workers: List[Worker] = list.with_capacity(list.len(clients))
     for take client in take clients {
         let (to, from): (Sender[Transfer], Receiver[Transfer]) = channel.new(1)
-        let job = Work(index: list.len(workers), client: take client, mailbox: take from,
-            finished: channel.sender(done), wake: channel.sender(inbox),
-            object_ms: d.policy.object_ms, clock: d.clock)
+        let job = Work(
+            index: list.len(workers),
+            client: take client,
+            mailbox: take from,
+            finished: channel.sender(done),
+            wake: channel.sender(inbox),
+            object_ms: d.policy.object_ms,
+            clock: d.clock,
+        )
         let child = task.spawn(tasks, bytes 262144, take job, worker)
         list.push(mut workers, Worker(inbox: take to, child: take child, active: None))
     }

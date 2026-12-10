@@ -35,8 +35,14 @@ pub type Policy: send {
 
 fn load_keys(source: KeyFile) -> Option[std.jwt.PublicKeys] waits {
     let mut jwks = string.new()
-    let Ok(()) = std.file.read_string_bounded(source.directory, mut jwks, source.path,
-        source.max_bytes) else {
+    let Ok(
+        (),
+    ) = std.file.read_string_bounded(
+        source.directory,
+        mut jwks,
+        source.path,
+        source.max_bytes,
+    ) else {
         return None
     }
     let Ok(take keys) = std.jwt.jwks_public(jwks) else {
@@ -48,23 +54,41 @@ fn load_keys(source: KeyFile) -> Option[std.jwt.PublicKeys] waits {
     Some(take keys)
 }
 
-pub fn open_oidc(take issuer: String, take audience: String, take source: KeyFile,
-    take workload: Workload) -> Option[Oidc] waits {
-    if !std.string.starts_with(issuer, "https://") || audience == "" || !positive_id(
-        workload.repository_id) || workload.workflow == "" || workload.write_ref == "" ||
-        source.max_bytes == 0 || source.refresh_ms == 0 {
+pub fn open_oidc(
+    take issuer: String,
+    take audience: String,
+    take source: KeyFile,
+    take workload: Workload,
+) -> Option[Oidc] waits {
+    if !std.string.starts_with(issuer, "https://")
+        || audience == ""
+        || !positive_id(workload.repository_id)
+        || workload.workflow == ""
+        || workload.write_ref == ""
+        || source.max_bytes == 0
+        || source.refresh_ms == 0 {
         return None
     }
     let Some(take keys) = load_keys(source) else {
         return None
     }
-    Some(Oidc(issuer: take issuer, audience: take audience, source: take source,
-        keys: latest.new(arc.new(KeySet(public_keys: Some(take keys)))), workload: take workload))
+    Some(Oidc(
+        issuer: take issuer,
+        audience: take audience,
+        source: take source,
+        keys: latest.new(arc.new(KeySet(public_keys: Some(take keys)))),
+        workload: take workload,
+    ))
 }
 
 fn share_oidc(o: Oidc) -> Oidc {
-    Oidc(issuer: clone(o.issuer), audience: clone(o.audience), source: clone(o.source),
-        keys: latest.handle(o.keys), workload: clone(o.workload))
+    Oidc(
+        issuer: clone(o.issuer),
+        audience: clone(o.audience),
+        source: clone(o.source),
+        keys: latest.handle(o.keys),
+        workload: clone(o.workload),
+    )
 }
 
 pub fn share(p: Policy) -> Policy {
@@ -102,8 +126,12 @@ pub fn start_refresh(policy: Policy, tasks: Tasks, clock: Clock, err: Stderr) ->
         return None
     }
     let next = std.clock.deadline_after_ms(host.mono_ns(clock), o.source.refresh_ms)
-    Some(task.spawn(tasks, bytes 2097152,
-        Refresh(clock, source: clone(o.source), keys: latest.handle(o.keys), next, err), refresh))
+    Some(task.spawn(
+        tasks,
+        bytes 2097152,
+        Refresh(clock, source: clone(o.source), keys: latest.handle(o.keys), next, err),
+        refresh,
+    ))
 }
 
 // These tags are computed from operator-provided Secret grants at startup.
@@ -164,8 +192,14 @@ fn oidc_access(policy: Oidc, raw: Bytes, r: Region, now: u64) -> Option[Access] 
     }
     let algorithms = std.jwt.Allow(first: Rs256, rest: [Es256, EdDsa])
     let now_secs = now / 1000
-    let rules = std.jwt.Rules(allow: take algorithms, now_secs, leeway_secs: 15,
-        iss: Some(clone(policy.issuer)), aud: Some(clone(policy.audience)), require_exp: true)
+    let rules = std.jwt.Rules(
+        allow: take algorithms,
+        now_secs,
+        leeway_secs: 15,
+        iss: Some(clone(policy.issuer)),
+        aud: Some(clone(policy.audience)),
+        require_exp: true,
+    )
     let Ok(jwt) = std.jwt.verify_jwt_public(compact, rules, public) else {
         return None
     }
@@ -189,8 +223,8 @@ fn oidc_access(policy: Oidc, raw: Bytes, r: Region, now: u64) -> Option[Access] 
     let workflow = claim(doc, "/workflow_ref")?
     let ref = claim(doc, "/ref")?
     let event = claim(doc, "/event_name")?
-    if repository_id != policy.workload.repository_id || workflow !=
-        "\(policy.workload.workflow)@\(ref)" {
+    if repository_id != policy.workload.repository_id
+        || workflow != "\(policy.workload.workflow)@\(ref)" {
         return None
     }
     if event == "pull_request" {
