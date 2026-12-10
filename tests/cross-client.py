@@ -129,7 +129,7 @@ def remote_config(slot, base, public, key=None):
     signer = "None" if key is None else f"Some({json.dumps(str(key))})"
     config.joinpath("config.hcfg").write_text(
         f'user_v1.Config(routes: [], cache: Some(Remote(url: "{base}", '
-        f'trusted: {trusted}, trusted_checkers: [], trusted_testers: [], signing_key: {signer}, settings: Some(RemoteSettings('
+        f'trusted: {trusted}, trusted_checkers: [], trusted_testers: [], verdict_epochs: [], signing_key: {signer}, settings: Some(RemoteSettings('
         'record_bytes: Some(16777216), blob_bytes: Some(268435456), work_bytes: Some(1073741824), drain_s: Some(30))))))\n'
     )
 
