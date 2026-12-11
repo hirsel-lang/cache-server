@@ -1,7 +1,7 @@
 pkg_v1.Package(
     name: "github.com/hirsel-lang/cache_server",
     version: "1.0.2",
-    min_hirsel: "0.5.0",
+    min_hirsel: "0.5.1",
     description: Some("Signed .hpack artifact depot Place for Hirsel."),
     topics: Some(["cache", "hpack", "artifacts", "depot", "storage"]),
     charge: ChargeV1,
