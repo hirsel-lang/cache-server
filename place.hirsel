@@ -1,3 +1,5 @@
+//! Hirsel Place runtime wiring, request limits, and HTTP endpoints for the cache server.
+
 pub type Limits: shareable + send {
     pack_bytes: u64,
     catalog_bytes: u64,

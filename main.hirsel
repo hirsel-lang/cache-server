@@ -1,3 +1,5 @@
+//! Entry point and OIDC configuration for the signed .hpack artifact depot Place.
+
 type OidcSettings: codec {
     issuer: String,
     audience: String,

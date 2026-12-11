@@ -1,3 +1,5 @@
+//! Binary .hpack archive header, index row, and signed trailer codec.
+
 const HEAD: u64 = 24
 
 const ROW: u64 = 64

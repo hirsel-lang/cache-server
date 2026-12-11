@@ -1,3 +1,5 @@
+//! Read, write, and ephemeral namespace authorization tokens for the artifact depot.
+
 // Read is the static T2 read token, Write is T2 and Ephemeral is T1, bound by
 // the Depot to the e/<namespace>/ it derives from the credential.
 pub type Access: key = Read | Write | Ephemeral(String)
