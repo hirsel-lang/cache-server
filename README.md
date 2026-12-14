@@ -45,7 +45,7 @@ continues to advance on the monotonic clock if the wall clock moves back.
 
 ## Run natively
 
-Use Hirsel 0.5.2-pre and an existing S3-compatible bucket with path-style HTTPS
+Use Hirsel 0.6.0 and an existing S3-compatible bucket with path-style HTTPS
 access. The executable serves TLS itself. Docker, Compose and a separate database
 are unnecessary. To exercise the server without a bucket, see [Verification](#verification).
 

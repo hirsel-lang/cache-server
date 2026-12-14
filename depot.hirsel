@@ -153,14 +153,8 @@ type Error: send = Storage | ConditionFailed | InvalidListing | Quota
 type Reservation: send = Reserved | Renewed | Duplicate | Abandoned(Pack)
 
 fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
-    let packs: store.TableDecl[
-        String,
-        Pack,
-    ] = store.declare_table(mut d, "packs", std.codec.key_string(), std.codec.of())?
-    let catalogs: store.TableDecl[
-        String,
-        Catalog,
-    ] = store.declare_table(mut d, "catalogs", std.codec.key_string(), std.codec.of())?
+    let packs: store.TableDecl[String, Pack] = store.declare_table(mut d, "packs")?
+    let catalogs: store.TableDecl[String, Catalog] = store.declare_table(mut d, "catalogs")?
     let admitted: store.Cell[u64] = store.declare_cell(mut d, "admitted_bytes", std.codec.of())?
     let catalog_bytes: store.Cell[u64] = store.declare_cell(mut d, "catalog_bytes", std.codec.of())?
     Ok(Tables(
