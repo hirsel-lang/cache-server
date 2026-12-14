@@ -304,12 +304,13 @@ fn serve(take job: Job) -> Result[(), place.Error] waits {
         retention: settings.retention,
     )
     let (silent, _) = provide.stderr(bytes 0, None)
+    let prepared = place.prepare(take config, list.len(objects))?
     place.serve(
         take listeners,
         take tls,
         take opened,
         take objects,
-        take config,
+        take prepared,
         settings.clock,
         provide.random(PACK_RANDOM_SEED),
         tasks,
@@ -363,7 +364,7 @@ fn start_site_with(
         public,
         2,
         "cache.test",
-        [Dns("cache.test")],
+        [Dns("cache.test"), Dns("localhost")],
         before,
         after,
     ))
@@ -372,7 +373,7 @@ fn start_site_with(
     let mut identities: List[std.https.Identity] = list.new()
     list.push(
         mut identities,
-        std.https.Identity(names: ["cache.test"], chain: take chain, key: take key),
+        std.https.Identity(names: ["cache.test", "localhost"], chain: take chain, key: take key),
     )
     let tls = option.unwrap(std.https.server(take identities))
     let (take listener, address) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
@@ -548,6 +549,10 @@ fn refuses_unsigned(site: Site) waits {
         (BAD_ALGORITHM_NAME, BAD_ALGORITHM),
         (BAD_DOMAIN_NAME, BAD_DOMAIN),
         (BAD_LEGACY_NAME, BAD_LEGACY),
+        (BAD_UNLISTED_NAME, BAD_UNLISTED),
+        (BAD_COUNT_PAD_NAME, BAD_COUNT_PAD),
+        (BAD_ALG_PAD_NAME, BAD_ALG_PAD),
+        (BAD_LEN_PAD_NAME, BAD_LEN_PAD),
         (BAD_EMPTY_AUTH_NAME, BAD_EMPTY_AUTH),
         (BAD_REPEAT_AUTH_NAME, BAD_REPEAT_AUTH),
         (BAD_SHORT_AUTH_NAME, BAD_SHORT_AUTH),
@@ -565,7 +570,8 @@ fn refuses_unsigned(site: Site) waits {
 
 @test
 fn signed_ingest(clock: Clock, random: Random, tasks: Tasks, net: Net) -> Result[(), String] waits {
-    let _ = exercise(net, clock, random, tasks, refuses_unsigned)
+    let report = exercise(net, clock, random, tasks, refuses_unsigned)
+    assert_pack_writes(report, 1)
     Ok(())
 }
 

@@ -1,8 +1,6 @@
-"""Exercise the installed compiler's signed depot client against the HTTPS Place.
+"""Observe signed uploads and ranged reads from the installed Hirsel compiler.
 
-Run with a toolchain containing hirsel@90eaf1ed or later on PATH, which writes
-FORMAT 2 packs to the m/ namespace. The probe passes no bearer option to it. A loopback-only relay supplies the fixture
-credential without changing the compiler's paths, HTTP conditions, or bodies.
+The loopback relay records HTTP outcomes and forwards the client's own credentials.
 """
 import base64
 from contextlib import contextmanager
@@ -37,31 +35,18 @@ def hirsel(*args, cwd, env=None, capture=False, run_guest=False):
 def launch(scratch):
     package = scratch / "server"
     package.mkdir()
-    for path in ROOT.glob("*.hirsel"):
+    for path in [*ROOT.glob("*.hirsel"), ROOT / "hirsel.hcfg", ROOT / "hirsel.lock"]:
         if path.name != "main.hirsel":
             shutil.copy(path, package)
-    for name in ("fixtures.hirsel", "laws.hirsel", "cross-server.hirsel"):
-        shutil.copy(ROOT / "tests" / name, package)
-    manifest = f'''pkg_v1.Package(
-        name: "{PACKAGE}", version: "1.0.1", min_hirsel: "0.5.0", charge: ChargeV1,
-        sources: [("hpack.hirsel", "hpack"), ("authority.hirsel", "authority"),
-            ("depot.hirsel", "depot"), ("place.hirsel", "place"), ("fixtures.hirsel", "laws"),
-            ("laws.hirsel", "laws"), ("cross-server.hirsel", "laws")],
-        program: Some(Program(module: Some("laws"), function: Some("cross_server"))),
-        dependencies: [("std", Toolchain(package: "std", major: 1, authority: [])),
-            ("store", Toolchain(package: "store", major: 1, authority: [])),
-        ("s3", Published(package: "hirsel.ai/s3", major: 1,
-            root: "sha256:2936bd971e12ca01f743232e7615f99bf24c2311644b678aa273b716ac9559a6",
-            locator: Git(url: "https://github.com/hirsel-lang/s3",
-                rev: "46c15d6ec1301a90eeb1321a12c3870a17c5cd51", reference: None, dir: None),
-            authority: [Net, Clock, Random, Tasks, Secret, Cred])),],
-        build: Some(Build(root_limit: Some(1073741824))),
+    shutil.copytree(ROOT / "tests", package / "tests")
+    harness = ("fixtures.hirsel", "laws.hirsel", "cross-server.hirsel")
+    (package / "main.hirsel").write_text(
+        "\n".join((ROOT / "tests" / name).read_text() for name in harness)
     )
-    '''
-    (package / "hirsel.hcfg").write_text(manifest)
     executable = scratch / "cache-server"
     hirsel(
-        "build", ".", "-o", executable,
+        "build", ".", "--locked", "--entry", f"{PACKAGE}@1/main/cross_server",
+        "--set", "build.root_limit=1073741824", "-o", executable,
         "--grant", "Clock", "--grant", "Random", "--grant", "Tasks", "--grant", "Stdout",
         "--grant", "Stdin", "--grant", "Net=Listen 127.0.0.1/32 1-65535", cwd=package,
     )
@@ -87,9 +72,8 @@ def relay(port, pem, trace):
             try:
                 fields = {
                     k: v for k, v in self.headers.items()
-                    if k.lower() not in ("connection", "authorization", "host")
+                    if k.lower() not in ("connection", "host")
                 }
-                fields["Authorization"] = "Bearer fixture-writer" if self.command == "PUT" else "Bearer fixture-reader"
                 body = self.rfile.read(int(self.headers.get("content-length", "0")))
                 sock.request(self.command, self.path, body, fields)
                 reply = sock.getresponse()
@@ -125,31 +109,43 @@ def relay(port, pem, trace):
 def remote_config(slot, base, public, key=None):
     config = slot / "config" / "hirsel"
     config.mkdir(parents=True)
-    trusted = f'["{public}"]' if key is None else "[]"
+    trusted = f'["{public}"]' if public and key is None else "[]"
     signer = "None" if key is None else f"Some({json.dumps(str(key))})"
+    write_auth = 'Some(Bearer(Environment("PROBE_WRITE")))' if key else "None"
     config.joinpath("config.hcfg").write_text(
         f'user_v1.Config(routes: [], cache: Some(Remote(url: "{base}", '
+        f'read_auth: Some(Bearer(Environment("PROBE_READ"))), write_auth: {write_auth}, '
         f'trusted: {trusted}, trusted_checkers: [], trusted_testers: [], verdict_epochs: [], signing_key: {signer}, settings: Some(RemoteSettings('
         'record_bytes: Some(16777216), blob_bytes: Some(268435456), work_bytes: Some(1073741824), drain_s: Some(30))))))\n'
     )
 
 
-def run_app(app, slot):
-    env = dict(os.environ, XDG_CACHE_HOME=str(slot / "cache"), XDG_STATE_HOME=str(slot / "state"),
-               XDG_CONFIG_HOME=str(slot / "config"))
+def compile_app(app, slot, *, command="run", publish=False, roots=None):
+    env = dict(os.environ, PROBE_READ="fixture-reader", XDG_CACHE_HOME=str(slot / "cache"),
+               XDG_STATE_HOME=str(slot / "state"), XDG_CONFIG_HOME=str(slot / "config"))
+    env.pop("HIRSEL_CACHE_DIR", None)
+    if roots:
+        env.pop("SSL_CERT_DIR", None)
+        env["SSL_CERT_FILE"] = str(roots)
+    if publish:
+        env["PROBE_WRITE"] = "fixture-writer"
     binary = slot / "exe"
+    flags = ["--release", "--set", "build.root_limit=67108864"] if command == "release" else []
+    if flags:
+        command = "build"
     out = hirsel(
-        "run", ".", "--json", "--debug-lines", "on", "-o", binary,
-        cwd=app, env=env, capture=True, run_guest=True,
+        command, ".", *flags, "--json", "--debug-lines", "on", "-o", binary,
+        cwd=app, env=env, capture=True, run_guest=command == "run",
     )
-    document = json.loads(out)
-    native = document["result"]["build"]["native"]
+    result = json.loads(out)["result"]
+    native = (result["build"] if command == "run" else result)["native"]
     return binary.read_bytes(), native["compiled"]
 
 
 def prove(scratch, port, pem):
     # RFC 8410 PKCS#8 Ed25519 key with the same deterministic seed as write-fixtures.py.
     key = scratch / "fixture.pk8"
+    key.touch(mode=0o600)
     key.write_bytes(bytes.fromhex("302e020100300506032b657004220420") + bytes(range(32)))
     spki = subprocess.check_output(
         ["openssl", "pkey", "-inform", "DER", "-in", key, "-pubout", "-outform", "DER"],
@@ -175,7 +171,7 @@ def prove(scratch, port, pem):
     with relay(port, pem, trace) as base:
         writer = scratch / "writer"
         remote_config(writer, base, public, key)
-        cold, compiled = run_app(app, writer)
+        cold, compiled = compile_app(app, writer, publish=True)
         assert compiled > 0, compiled
         assert any(method == "PUT" and path.startswith("/m/p/") and status == 201
                    for method, path, _, status in trace), trace
@@ -185,13 +181,43 @@ def prove(scratch, port, pem):
         trace.clear()
         reader = scratch / "reader"
         remote_config(reader, base, public)
-        warm, rebuilt = run_app(app, reader)
+        warm, rebuilt = compile_app(app, reader)
         assert rebuilt == 0 and warm == cold, (rebuilt, warm == cold)
         assert any(method == "GET" and path.startswith("/m/c/") and status == 200
                    for method, path, _, status in trace), trace
         ranged = [request for request in trace if request[0] == "GET" and request[1].startswith("/m/p/")]
         assert len(ranged) >= 2 and all(kind and status == 206 for _, _, kind, status in ranged), trace
-    print("Compiler cold upload and fresh reader passed. Reader compiled 0 and linked identical bytes.")
+        trace.clear()
+        excluded = scratch / "excluded"
+        remote_config(excluded, base, None)
+        _, rebuilt = compile_app(app, excluded)
+        assert rebuilt > 0 and not trace, (rebuilt, trace)
+
+    roots = scratch / "roots.pem"
+    roots.write_text(pem)
+    direct_reader = scratch / "direct-reader"
+    remote_config(direct_reader, f"https://localhost:{port}", public)
+    direct_bytes, rebuilt = compile_app(app, direct_reader, roots=roots)
+    assert rebuilt == 0 and direct_bytes == cold, (rebuilt, direct_bytes == cold)
+    # Test recipe assembly in fresh stores and independent source directories.
+    url = f"https://localhost:{port}"
+    for command, status in (("build", 7), ("release", 8)):
+        app.joinpath("main.hirsel").write_text(
+            f"pub fn main() -> Result[(), Exit] {{ Error(Exit(status: {status})) }}\n"
+        )
+        builder = scratch / f"{command}-writer"
+        remote_config(builder, url, public, key)
+        built, compiled = compile_app(app, builder, command=command, publish=True, roots=roots)
+        assert compiled > 0, (command, compiled)
+        consumer = scratch / f"{command}-reader"
+        remote_config(consumer, url, public)
+        other = consumer / "checkout"
+        shutil.copytree(app, other, ignore=shutil.ignore_patterns(".hirsel*"))
+        reused, rebuilt = compile_app(other, consumer, command=command, roots=roots)
+        assert rebuilt == 0 and built == reused, (command, rebuilt, built == reused)
+    print("Cold upload, ranged reads, and direct HTTPS reuse for run, build and release passed. "
+          "All trusted readers compiled 0 and linked identical bytes. "
+          "The untrusted reader rebuilt locally.")
 
 
 def main():

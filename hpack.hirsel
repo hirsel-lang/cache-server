@@ -91,9 +91,7 @@ fn ordered(b: Bytes, last: u64, row: u64) -> bool noalloc {
 
 pub fn digest(b: Bytes) -> String {
     let hash = std.sha256.hash(b)
-    let mut out = string.from("")
-    std.hex.encode(mut out, bytebuf.view_inline(hash, 0, 32))
-    take out
+    "\(hash:x)"
 }
 
 fn signer_id(key: Bytes) -> Inline[u8, 32] {
@@ -113,50 +111,25 @@ pub fn builder_id(key: Bytes) -> String {
 }
 
 fn name(b: Bytes, at: u64) -> String {
-    let mut text = string.from("")
-    std.hex.encode(mut text, list.slice(b, at, at + 32))
-    take text
-}
-
-// AUTH is a u32 count and 4 zero bytes, then entries strictly ordered by
-// (algorithm, key ID): algorithm u8, 7 zero bytes, key ID, u32 signature
-// length, 4 zero bytes, and the signature zero-padded to 8 bytes.
-fn auth_layout(b: Bytes, auth: u64, tail: u64) -> Result[(), Error] {
-    if tail - auth < 8 || !zero(b, auth + 4, 4) {
-        return Error(Layout)
-    }
-    let count = le(b, auth, 4)
-    if count == 0 {
-        return Error(Layout)
-    }
-    let mut cursor = auth + 8
-    let mut previous: Option[u64] = None
-    for _i in 0u64 .. count {
-        if tail - cursor < AUTH_ENTRY || !zero(b, cursor + 1, 7) || !zero(b, cursor + 44, 4) {
-            return Error(Layout)
-        }
-        let length = le(b, cursor + 40, 4)
-        let padded = (length + 7) & ~7u64
-        if padded > tail - cursor - AUTH_ENTRY
-            || !zero(b, cursor + AUTH_ENTRY + length, padded - length) {
-            return Error(Layout)
-        }
-        if let Some(last) = previous {
-            if b[last] > b[cursor]
-                || (b[last] == b[cursor] && byte_order(b, last + 8, cursor + 8, 32) >= 0) {
-                return Error(Layout)
-            }
-        }
-        previous = Some(cursor)
-        cursor += AUTH_ENTRY + padded
-    }
-    if cursor != tail {
-        return Error(Layout)
-    }
-    Ok(())
+    let id = list.slice(b, at, at + 32)
+    "\(id:x)"
 }
 
 fn verified_seal(b: Bytes, key: Bytes, index: u64, auth: u64, tail: u64) -> Result[(), Error] {
+    // A depot accepts exactly one Ed25519 entry. Match its key before hashing the index.
+    if tail - auth != 8 + AUTH_ENTRY + 64 || le(b, auth, 8) != 1 {
+        return Error(Layout)
+    }
+    let entry = auth + 8
+    if b[entry] != ED25519 {
+        return Error(Algorithm)
+    }
+    if !zero(b, entry + 1, 7) || le(b, entry + 40, 8) != 64 {
+        return Error(Layout)
+    }
+    if list.slice(b, entry + 8, entry + 40) != key {
+        return Error(Signature)
+    }
     let mut sum = std.check.start()
     std.check.add(mut sum, b, 0, HEAD)
     std.check.add(mut sum, b, index, tail + 56)
@@ -171,22 +144,6 @@ fn verified_seal(b: Bytes, key: Bytes, index: u64, auth: u64, tail: u64) -> Resu
     let raw = bytebuf.view_inline(root, 0, 32)
     if raw != list.slice(b, tail + 24, tail + 56) {
         return Error(Digest)
-    }
-    auth_layout(b, auth, tail)?
-    // The only accepted signer set is the single Ed25519 key of the uploader's
-    // role, so ML-DSA-87 and unknown algorithms refuse even beside it.
-    let mut cursor = auth + 8
-    while cursor < tail {
-        if b[cursor] != ED25519 {
-            return Error(Algorithm)
-        }
-        cursor += AUTH_ENTRY + ((le(b, cursor + 40, 4) + 7) & ~7u64)
-    }
-    let entry = auth + 8
-    if le(b, auth, 4) != 1
-        || list.slice(b, entry + 8, entry + 40) != key
-        || le(b, entry + 40, 4) != 64 {
-        return Error(Signature)
     }
     let mut message: Bytes = clone(b"hirsel.pack.v2\x00")
     list.extend(mut message, raw)

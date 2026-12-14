@@ -43,23 +43,72 @@ preconditions treat expired objects as absent even before collection. An expired
 be uploaded again before another catalog can list it. Within a running server, retention
 continues to advance on the monotonic clock if the wall clock moves back.
 
-## Running
+## Run natively
 
-Build an executable with `hirsel build . -o cache-server` and supply the
-following grants at build time or through an operator-owned manifest.
+Use Hirsel 0.5.2-pre and an existing S3-compatible bucket with path-style HTTPS
+access. The executable serves TLS itself. Docker, Compose and a separate database
+are unnecessary. To exercise the server without a bucket, see [Verification](#verification).
 
-- `Args`, `Clock`, `Random`, `Tasks`, `Process` and `Stderr`.
-- One directory grant for public configuration and certificate files.
-- Net grants for the configured listener, object endpoint DNS and HTTPS
-  connection.
-- Named Secret grants `tls_key` for the TLS private key with `tls_serve`,
-  `object_key` for the S3 signing root with `kdf`, and `read_token` and
-  `write_token` with `mac`. Supply bearer bytes through file or environment
-  bindings. Use independently generated tokens for the two grants.
+1. Create private `config/` and `secrets/` directories beside this README.
+   Copy [settings.json](examples/settings.json) to `config/settings.json`.
+   Set the public hostname, endpoint, region, bucket, unique prefix, access key ID
+   and builder public key. The placeholder key deliberately fails validation.
+2. Install the PEM chain in `config/chain.pem` and the matching unencrypted PKCS#8
+   DER key in `secrets/tls.key`. Put the S3 secret access key in `secrets/object.key`.
+   Supply independent random bearer token strings in `secrets/read.token` and
+   `secrets/write.token`, without trailing newlines. Restrict all secret files
+   to the service account. Keep the builder signing key on the publishing machine.
+3. Review [the build grants](examples/build.sh). They allow a loopback listener on
+   port 8448 and public HTTPS to `s3.example.org`. Match the DNS and TLS grants
+   to your endpoint. For remote clients, bind a reachable address and narrow the
+   listener grant to it. Rebuild whenever the grants change. Hirsel supplies
+   `Args` automatically.
+4. From the repository directory, build and check the local configuration.
 
-Pass the configuration file path, relative to the granted directory, and its
-maximum size in bytes as the executable's two arguments. The object storage
-prefix identifies one depot. Give each independent depot a distinct prefix.
+```sh
+sh examples/build.sh
+hirsel launcher run ./cache-server -- settings.json 65536 --check
+```
+
+The first argument is relative to the granted configuration directory. The second
+bounds the file read in bytes. Unknown settings are rejected. The check loads the
+TLS identity and policy and validates serving limits and signing roles. It exits
+before opening the bucket, claiming a writer or binding a socket. It cannot
+establish S3 access, a working TLS handshake or listener availability.
+
+Start the server from the same directory with the same files.
+
+```sh
+hirsel launcher run ./cache-server -- settings.json 65536
+```
+
+## Connect a compiler
+
+On the publishing machine, create an Ed25519 key once in a new private directory.
+OpenSSL writes the public key in SubjectPublicKeyInfo format. The final 32 bytes
+are the raw key used by the server and readers.
+
+```sh
+umask 077
+openssl genpkey -algorithm ED25519 -outform DER -out builder.pk8
+openssl pkey -inform DER -in builder.pk8 -pubout -outform DER |
+  tail -c 32 | od -An -v -tx1 | tr -d ' \n'
+```
+
+Copy [reader.hcfg](examples/reader.hcfg) into
+`${XDG_CONFIG_HOME:-$HOME/.config}/hirsel/config.hcfg`, or merge its `cache`
+field into your existing config. Set the HTTPS URL and the same public key as
+`builders`. Supply `HIRSEL_DEPOT_READ` from the read token. On the publishing
+machine also set `write_auth: Some(Bearer(Environment("HIRSEL_DEPOT_WRITE")))`
+and `signing_key: Some("/absolute/path/to/builder.pk8")` in the Remote record.
+Supply `HIRSEL_DEPOT_WRITE` from the write token. Run `hirsel cache info` to
+inspect trust and scope. Adjust client transfer limits and server admission
+limits together, leaving room for pack headers, signatures and indexes.
+
+A normal build still compiles misses locally. The Depot stores signed outputs
+and never runs a compiler or accepts build jobs.
+
+## Settings
 
 The JSON configuration fields are declared in `main.hirsel`. Set `listen`,
 `backlog`, `server_name` and `certificates` for HTTPS. The certificate file
@@ -73,7 +122,7 @@ Set `builders` to a list of hexadecimal Ed25519 public keys. Each `trusted_teste
 entry has the form `{"key":"<64 hex digits>","tier":"ephemeral"}`. Keys must be
 distinct across both lists. The tier (`ephemeral`, `sentinel` or `release`) is the highest
 trust granted to that key, independent of the HTTP credential. An ephemeral tester can never
-publish in `m/`. Either list may be empty. Builders own artifact catalogs and trusted testers
+publish in `m/`. At least one list must contain a key. Builders own artifact catalogs and trusted testers
 own test verdict catalogs. Clients use
 the domain `hirsel.depot-verdict-scope.v2` for verdict catalogs. The Depot
 treats a scope as an opaque digest; the client binds it to its `host:` or
@@ -131,9 +180,16 @@ cranelift,llvm -j 2`. The laws use HTTPS and a simulated S3 bucket through
 the ordinary server handler and objects@1 Store path. The signed fixtures can
 be regenerated with `python3 tests/write-fixtures.py`.
 
-Run `python3 tests/cross-client.py` with the FORMAT 2 depot compiler from
-`90eaf1ed` or later and OpenSSL available. The proof
-runs the compiler's writer and a fresh reader. Its loopback relay adds the
-fixture bearer token.
-The relay preserves the compiler's requests and the Place's status codes and
-bytes.
+With Python 3 and OpenSSL installed, run the two integration checks.
+
+```sh
+python3 tests/startup.py
+python3 tests/cross-client.py
+```
+
+The first builds the production entry point with the example grants and checks
+temporary settings, including invalid policies. The second uses a simulated
+bucket. A loopback relay observes the compiler's own authenticated uploads and
+ranged reads. Fresh readers also connect over HTTPS directly. The test compares
+executable bytes and the number of compiled units, and checks that a reader
+without builder trust rebuilds locally.

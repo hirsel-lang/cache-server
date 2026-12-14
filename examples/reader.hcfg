@@ -1,0 +1,18 @@
+user_v1.Config(
+    routes: [],
+    cache: Some(Remote(
+        url: "https://cache.example.org:8448",
+        read_auth: Some(Bearer(Environment("HIRSEL_DEPOT_READ"))),
+        trusted: ["REPLACE_WITH_BUILDER_PUBLIC_KEY_HEX"],
+        trusted_checkers: [],
+        trusted_testers: [],
+        verdict_epochs: [],
+        signing_key: None,
+        settings: Some(RemoteSettings(
+            record_bytes: Some(8388608),
+            blob_bytes: Some(8388608),
+            work_bytes: Some(67108864),
+            drain_s: Some(30),
+        )),
+    )),
+)

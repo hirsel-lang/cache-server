@@ -84,6 +84,12 @@ def auth_section(entries):
     return auth
 
 
+def corrupt_padding(entries, offset):
+    encoded = bytearray(auth_section(entries))
+    encoded[offset] = 1
+    return bytes(encoded)
+
+
 def pack(rows, *, signer=KEY, bad_signature=False, bad_offset=False, authenticators=None,
          message=V2, encode_auth=auth_section):
     """A FORMAT 2 signed pack: HEAD payload* ROWS FANO ORIG HASH AUTH TAIL."""
@@ -279,6 +285,10 @@ def main():
         EMPTY_CATALOG=empty, BAD_SIGNATURE=bad_signature, BAD_BODY=valid[:24]+b"!"+valid[25:],
         BAD_OFFSET=bad_offset, BAD_KIND=bad_kind, BAD_ML_DSA=ml_dsa_only, BAD_COSIGNED=cosigned,
         BAD_ALGORITHM=unknown_alg, BAD_DOMAIN=wrong_domain, BAD_LEGACY=legacy,
+        BAD_UNLISTED=pack(rows, signer=Ed25519PrivateKey.from_private_bytes(bytes([42]) * 32))[0],
+        BAD_COUNT_PAD=pack(rows, encode_auth=lambda entries: corrupt_padding(entries, 4))[0],
+        BAD_ALG_PAD=pack(rows, encode_auth=lambda entries: corrupt_padding(entries, 9))[0],
+        BAD_LEN_PAD=pack(rows, encode_auth=lambda entries: corrupt_padding(entries, 52))[0],
         BAD_EMPTY_AUTH=pack(rows, encode_auth=lambda _: auth_section([]))[0],
         BAD_REPEAT_AUTH=pack(rows, encode_auth=lambda entries: auth_section(entries * 2))[0],
         BAD_SHORT_AUTH=pack(rows, encode_auth=lambda entries: auth_section(entries)[:-1])[0],

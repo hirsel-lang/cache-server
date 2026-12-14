@@ -1,2 +1,7 @@
 .hirsel-core/
 *.hpk
+/config/
+/secrets/
+/cache-server
+/cache-server.hirsel-debug
+/.hirsel-debug/

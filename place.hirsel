@@ -516,26 +516,23 @@ fn admit(
     Ok(())
 }
 
-pub fn serve(
-    take listeners: List[Listener],
-    take tls: std.https.Server,
-    take db: store.Db,
-    take objects: List[s3.Client],
-    take config: Config,
-    clock: Clock,
-    random: Random,
-    tasks: Tasks,
-    err: Stderr,
-    take stop: Receiver[u64],
-) -> Result[(), Error] waits {
+// Validate the full serving policy before acquiring a bucket writer or listener.
+pub opaque type Prepared: send {
+    config: Config,
+    signing_keys: List[SigningKey],
+    lanes: u64,
+}
+
+pub fn prepare(take config: Config, lanes: u64) -> Result[Prepared, Error] {
     let limits = config.limits
     let largest = order.max(limits.pack_bytes, limits.catalog_bytes)
-    let lanes = list.len(objects)
     let conns = order.min(config.http.http_max, config.http.sockets_max)
     let Some(handler_total) = int.checked_mul(conns, config.http.handler_bytes) else {
         return Error(Configuration)
     }
-    if limits.pack_bytes == 0
+    if conns == 0
+        || config.http.handler_bytes == 0
+        || limits.pack_bytes == 0
         || limits.catalog_bytes == 0
         || limits.queue == 0
         || limits.server_bytes == 0
@@ -568,6 +565,27 @@ pub fn serve(
     for tester in config.trusted_testers {
         admit(tester.public, Tester(tester.tier), mut ids, mut signing_keys)?
     }
+    Ok(Prepared(config: take config, signing_keys: take signing_keys, lanes))
+}
+
+pub fn serve(
+    take listeners: List[Listener],
+    take tls: std.https.Server,
+    take db: store.Db,
+    take objects: List[s3.Client],
+    take prepared: Prepared,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+    take stop: Receiver[u64],
+) -> Result[(), Error] waits {
+    let Prepared(config: take config, signing_keys: take signing_keys, lanes) = take prepared
+    if lanes != list.len(objects) {
+        return Error(Configuration)
+    }
+    let limits = config.limits
+    let largest = order.max(limits.pack_bytes, limits.catalog_bytes)
     let storage = depot.open(take db, config.retention, random, clock) ?=> Store
     let (
         send_requests,

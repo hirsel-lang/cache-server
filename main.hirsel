@@ -71,12 +71,12 @@ fn configuration(argv: Args, directory: Dir) -> Result[Settings, Exit] waits {
     let Some(config_limit) = positive_arg(argv, 1) else {
         return Error(invalid)
     }
-    if args.len(argv) != 2 {
+    if args.len(argv) != 2 && !(args.len(argv) == 3 && args.get(argv, 2) == Some("--check")) {
         return Error(invalid)
     }
     let mut input: Bytes = list.new()
     std.file.read_bounded(directory, mut input, path, config_limit) ?=> |_| invalid
-    let format: std.json.Format[Settings] = std.json.interop(std.json.IgnoreUnknown) ?=> |_| invalid
+    let format: std.json.Format[Settings] = std.json.interop(std.json.RejectUnknown) ?=> |_| invalid
     Ok(std.json.decode_typed(format, take input, config_limit) ?=> |_| invalid)
 }
 
@@ -264,6 +264,7 @@ pub fn main(
     write_token: Secret,
 ) -> Result[(), Exit] waits {
     let cfg = configuration(argv, directory)?
+    let check = args.len(argv) == 3
     runner.serve_main(
         process,
         err,
@@ -271,6 +272,7 @@ pub fn main(
         scoped fn(take stop: Receiver[()]) -> Result[runner.Ended, runner.MainError] waits {
             serve(
                 cfg,
+                check,
                 directory,
                 net,
                 clock,
@@ -291,6 +293,7 @@ pub fn main(
 
 fn serve(
     cfg: Settings,
+    check: bool,
     directory: Dir,
     net: Net,
     clock: Clock,
@@ -304,14 +307,12 @@ fn serve(
     take signal: Receiver[()],
 ) -> Result[(), Exit] waits {
     let invalid = Exit(status: 64)
-    let Some(handler_total) = int.checked_mul(cfg.connections, cfg.handler_bytes) else {
-        return Error(invalid)
-    }
-    if cfg.connections == 0
-        || cfg.server_bytes < handler_total
-        || cfg.bucket_prefix == ""
+    if cfg.bucket_prefix == ""
+        || cfg.bucket_name == ""
+        || cfg.bucket_region == ""
+        || cfg.access_key_id == ""
+        || cfg.backlog == 0
         || cfg.object_ms == 0
-        || cfg.lanes < 2
         || cfg.lane_bytes == 0
         || cfg.config_bytes == 0
         || cfg.store_share == 0
@@ -321,6 +322,10 @@ fn serve(
     let address = std.net.parse_addr(cfg.listen) ?=> |_| invalid
     let server = identity(cfg, directory, tls_key)?
     let settings = policy(cfg, directory, read_token, write_token)?
+    let prepared = place.prepare(take settings, cfg.lanes) ?=> |_| invalid
+    if check {
+        return Ok(())
+    }
     let metadata = open_client(cfg, net, tasks, clock, random, object_key, "ledger", cfg.lanes)?
     let mut packs: List[s3.Client] = list.with_capacity(cfg.lanes)
     for _i in 0u64 .. cfg.lanes {
@@ -367,7 +372,7 @@ fn serve(
         take server,
         take db,
         take packs,
-        take settings,
+        take prepared,
         clock,
         random,
         tasks,
