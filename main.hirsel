@@ -83,7 +83,7 @@ fn configuration(argv: Args, directory: Dir) -> Result[Settings, Exit] waits {
 fn identity(
     cfg: Settings,
     directory: Dir,
-    tls_key: Secret,
+    tls_key: Secret[Bytes],
 ) -> Result[std.https.Server, Exit] waits {
     let invalid = Exit(status: 64)
     let mut bundle: Bytes = list.new()
@@ -123,8 +123,8 @@ fn decode_key(encoded: String) -> Result[Bytes, Exit] {
 fn policy(
     cfg: Settings,
     directory: Dir,
-    read: Secret,
-    write: Secret,
+    read: Secret[Bytes],
+    write: Secret[Bytes],
 ) -> Result[place.Config, Exit] waits {
     let invalid = Exit(status: 64)
     let reader = if cfg.static_read {
@@ -214,7 +214,7 @@ fn open_client(
     tasks: Tasks,
     clock: Clock,
     random: Random,
-    key: Secret,
+    key: Secret[Bytes],
     prefix: String,
     lane_count: u64,
 ) -> Result[s3.Client, Exit] waits {
@@ -258,10 +258,10 @@ pub fn main(
     tasks: Tasks,
     err: Stderr,
     process: Process,
-    tls_key: Secret,
-    object_key: Secret,
-    read_token: Secret,
-    write_token: Secret,
+    tls_key: Secret[Bytes],
+    object_key: Secret[Bytes],
+    read_token: Secret[Bytes],
+    write_token: Secret[Bytes],
 ) -> Result[(), Exit] waits {
     let cfg = configuration(argv, directory)?
     let check = args.len(argv) == 3
@@ -300,10 +300,10 @@ fn serve(
     random: Random,
     tasks: Tasks,
     err: Stderr,
-    tls_key: Secret,
-    object_key: Secret,
-    read_token: Secret,
-    write_token: Secret,
+    tls_key: Secret[Bytes],
+    object_key: Secret[Bytes],
+    read_token: Secret[Bytes],
+    write_token: Secret[Bytes],
     take signal: Receiver[()],
 ) -> Result[(), Exit] waits {
     let invalid = Exit(status: 64)

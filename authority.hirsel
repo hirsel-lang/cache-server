@@ -137,7 +137,7 @@ pub fn start_refresh(policy: Policy, tasks: Tasks, clock: Clock, err: Stderr) ->
 }
 
 // These tags are computed from operator-provided Secret grants at startup.
-pub fn token_tag(token: Secret) -> Result[Inline[u8, 32], ()] {
+pub fn token_tag(token: Secret[Bytes]) -> Result[Inline[u8, 32], ()] {
     let tag = secret.hmac_sha256(token, b"hirsel.cache-server.bearer.v1") ?=> |_| ()
     let mut fixed: Inline[u8, 32] = [0u8; 32]
     for i in 0u64 .. 32 {
