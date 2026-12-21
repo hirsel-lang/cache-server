@@ -16,9 +16,11 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@bc18c7becac5a04de9eb28b0ba5f44f36de7d43b
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@92df2e6c97a36c79b483ebb8fa65a60a5d415e88
     with:
       allow: '{".":"Dir,Net,Clock,Random,Stderr,Process,Tasks,Args,Secret,Cred"}'
+      tests: . --grant Clock --grant Random --grant Tasks --grant Net
       checks: |
+        export PACKAGE_STORE="$RUNNER_TEMP/hirsel-packages"
         python3 tests/startup.py
         python3 tests/cross-client.py

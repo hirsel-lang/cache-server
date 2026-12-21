@@ -1,6 +1,7 @@
 """Exercise the documented grants and settings without a bucket or a listener."""
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -50,5 +51,6 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="depot-startup-") as directory:
         work = Path(directory)
         image = work / "cache-server"
-        subprocess.run(["sh", "examples/build.sh", image], cwd=ROOT, check=True)
+        subprocess.run(["sh", "examples/build.sh"], cwd=ROOT, check=True)
+        shutil.move(ROOT / "cache-server", image)
         verify(work, image)

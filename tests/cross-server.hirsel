@@ -13,7 +13,12 @@ pub fn cross_server(
     let port = harness.site.address.port
     stdout.write(out, "\(port) \(roots)\n") ?=> |_| Exit(status: 74)
     let mut scratch: Bytes = list.with_capacity(1)
-    let _ = stdin.read(input, mut scratch, Never)
+    loop {
+        match stdin.try_read(input, mut scratch) {
+            Ok(None) => host.sleep_until(c, host.mono_ns(c) + 50000000u64),
+            _ => break,
+        }
+    }
     let _ = finish_site(take harness)
     Ok(())
 }

@@ -43,12 +43,13 @@ def launch(scratch):
     (package / "main.hirsel").write_text(
         "\n".join((ROOT / "tests" / name).read_text() for name in harness)
     )
-    executable = scratch / "cache-server"
+    executable = package / "cache-server"
     hirsel(
         "build", ".", "--locked", "--entry", f"{PACKAGE}@1/main/cross_server",
-        "--set", "build.root_limit=1073741824", "-o", executable,
+        "--set", "build.root_limit=1073741824", "-o", executable.name,
         "--grant", "Clock", "--grant", "Random", "--grant", "Tasks", "--grant", "Stdout",
-        "--grant", "Stdin", "--grant", "Net=Listen 127.0.0.1/32 1-65535", cwd=package,
+        "--grant", "Stdin", "--grant", "Net=Listen 127.0.0.1/32 1-65535",
+        *(["--package-store", store] if (store := os.environ.get("PACKAGE_STORE")) else []), cwd=package,
     )
     return subprocess.Popen(
         [executable], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, start_new_session=True,
@@ -134,7 +135,7 @@ def compile_app(app, slot, *, command="run", publish=False, roots=None):
     if flags:
         command = "build"
     out = hirsel(
-        command, ".", *flags, "--json", "--debug-lines", "on", "-o", binary,
+        command, ".", *flags, "--json", "-o", binary,
         cwd=app, env=env, capture=True, run_guest=command == "run",
     )
     result = json.loads(out)["result"]

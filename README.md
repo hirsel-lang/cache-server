@@ -175,8 +175,8 @@ grace period, or at `ephemeral_ttl_ms` in `e/` if that is sooner. Set
 
 ## Verification
 
-Run the package laws with `HIRSEL_JOBS=2 hirsel test . --locked --backend
-cranelift,llvm -j 2`. The laws use HTTPS and a simulated S3 bucket through
+Run the package laws with `HIRSEL_MAX_JOBS=2 hirsel test . --all --locked
+--grant Clock --grant Random --grant Tasks --grant Net -j 2`. The laws use HTTPS and a simulated S3 bucket through
 the ordinary server handler and objects@1 Store path. The signed fixtures can
 be regenerated with `python3 tests/write-fixtures.py`.
 
