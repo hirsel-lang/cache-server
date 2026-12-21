@@ -81,6 +81,7 @@ fn send_request(
         "cache.test",
         "cache.test",
         Roots(clone(site.roots)),
+        PublicWeb1,
         site.clock,
         due,
     ))
@@ -174,7 +175,7 @@ fn get(site: Site, path: String, token: Bytes) -> Reply waits {
 type SiteSettings: send {
     clock: Clock,
     retention: depot.Policy,
-    oidc: Option[authority.KeyFile],
+    jwks: Option[String],
     testers: List[place.TesterKey],
     server_bytes: u64,
 }
@@ -191,7 +192,7 @@ fn site_defaults(clock: Clock) -> SiteSettings {
             collect_ms: 50,
             object_ms: 5000,
         ),
-        oidc: None,
+        jwks: None,
         testers: [place.TesterKey(public: binary(TESTER_KEY), tier: Sentinel)],
         server_bytes: 134217728,
     )
@@ -205,6 +206,7 @@ type Job: send {
     bucket: s3.sim.Endpoint,
     bucket_time: Clock,
     settings: SiteSettings,
+    oidc: Option[authority.KeyFile],
     random: Random,
     tasks: Tasks,
     stop: Receiver[u64],
@@ -244,6 +246,7 @@ fn serve(take job: Job) -> Result[(), place.Error] waits {
         bucket: _,
         bucket_time,
         settings,
+        oidc,
         random,
         tasks,
         stop: take stop,
@@ -265,7 +268,7 @@ fn serve(take job: Job) -> Result[(), place.Error] waits {
     http.conns_max = 8
     http.http_max = 8
     http.handler_bytes = 8388608
-    let oidc = if let Some(source) = settings.oidc {
+    let oidc = if let Some(source) = oidc {
         let workload = authority.Workload(
             repository_id: "17",
             workflow: "owner/repo/.github/workflows/build.yml",
@@ -324,6 +327,8 @@ type Harness {
     child: Task[Result[(), place.Error]],
     bucket: s3.bucket.Bucket,
     stop: Sender[u64],
+    keys: Option[Dir],
+    mount: Option[Task[()]],
 }
 
 fn start_site(net: Net, clock: Clock, random: Random, tasks: Tasks) -> Harness waits {
@@ -338,6 +343,17 @@ fn start_site_with(
     take bucket: s3.bucket.Spec,
     take settings: SiteSettings,
 ) -> Harness waits {
+    let (keys, mount) = if let Some(jwks) = settings.jwks {
+        let (directory, take fs) = jwks_directory(tasks, clock, jwks)
+        (Some(directory), Some(take fs))
+    } else {
+        (None, None)
+    }
+    let oidc = if let Some(directory) = keys {
+        Some(authority.KeyFile(directory, path: "keys", max_bytes: 4096, refresh_ms: 100))
+    } else {
+        None
+    }
     let simulated = s3.bucket.start(tasks, clock, take bucket)
     let seed = provide.random(6455)
     let mut ca_public: Bytes = list.with_capacity(65)
@@ -386,6 +402,7 @@ fn start_site_with(
         bucket: simulated.endpoint,
         bucket_time: simulated.time,
         settings: take settings,
+        oidc: take oidc,
         random,
         tasks,
         stop: take stop,
@@ -396,13 +413,25 @@ fn start_site_with(
         child: take child,
         bucket: take simulated,
         stop: take send_stop,
+        keys,
+        mount: take mount,
     )
 }
 
 fn finish(take harness: Harness) -> (Result[(), place.Error], s3.sim.Report) waits {
-    let Harness(site, child: take child, bucket: take bucket, stop: take stop) = take harness
+    let Harness(
+        site,
+        child: take child,
+        bucket: take bucket,
+        stop: take stop,
+        keys: _,
+        mount: take mount,
+    ) = take harness
     let _ = channel.try_send(stop, std.clock.deadline_after_ms(host.mono_ns(site.clock), 1000))
     let ended = result.unwrap(task.join(take child))
+    if let Some(fs) = take mount {
+        let _ = std.task.cancel_join(take fs)
+    }
     (take ended, s3.bucket.finish(take bucket))
 }
 
@@ -530,7 +559,11 @@ fn depot_protocol(
     tasks: Tasks,
     net: Net,
 ) -> Result[(), String] waits {
-    let report = exercise(net, clock, random, tasks, round_trip)
+    let mut settings = site_defaults(clock)
+    settings.retention.orphan_grace_ms = 60000
+    let harness = start_site_with(net, clock, random, tasks, s3.bucket.spec(123), take settings)
+    round_trip(harness.site)
+    let report = finish_site(take harness)
     assert_pack_writes(report, 1)
     Ok(())
 }
@@ -605,13 +638,11 @@ fn bearer_authority(
     tasks: Tasks,
     net: Net,
 ) -> Result[(), String] waits {
-    let (directory, take fs) = jwks_directory(tasks, clock)
     let mut limits = site_defaults(clock)
-    limits.oidc = Some(authority.KeyFile(directory, path: "keys", max_bytes: 4096, refresh_ms: 100))
+    limits.jwks = Some(JWKS)
     let harness = start_site_with(net, clock, random, tasks, s3.bucket.spec(123), take limits)
     access(harness.site)
     let _ = finish_site(take harness)
-    let _ = std.task.cancel_join(take fs)
     Ok(())
 }
 
@@ -904,9 +935,8 @@ fn oidc_forward_clock_leeway(
     tasks: Tasks,
 ) -> Result[(), String] waits {
     let (time, take _hand) = provide.clock(0, 1700000000000)
-    let (directory, take fs) = jwks_directory(tasks, clock)
     let mut limits = site_defaults(time)
-    limits.oidc = Some(authority.KeyFile(directory, path: "keys", max_bytes: 4096, refresh_ms: 100))
+    limits.jwks = Some(JWKS)
     let harness = start_site_with(net, clock, random, tasks, s3.bucket.spec(123), take limits)
     let path = pack_path(PACK_NAME)
     assert(create(harness.site, path, binary(SKEW_JWT), binary(PACK)).status == 201)
@@ -914,7 +944,6 @@ fn oidc_forward_clock_leeway(
         assert(get(harness.site, path, binary(refused)).status == 401)
     }
     let _ = finish_site(take harness)
-    let _ = std.task.cancel_join(take fs)
     Ok(())
 }
 
@@ -930,10 +959,10 @@ fn serve_keys(take mount: KeyMount) waits {
     std.sim.fs.serve(mut fs, mut plan, clock, take port)
 }
 
-fn jwks_directory(tasks: Tasks, clock: Clock) -> (Dir, Task[()]) waits {
+fn jwks_directory(tasks: Tasks, clock: Clock, jwks: String) -> (Dir, Task[()]) waits {
     let (directory, take port) = provide.dir(bytes 4096)
     let fs = task.spawn(tasks, bytes 1048576, KeyMount(port: take port, clock), serve_keys)
-    result.unwrap(std.file.replace(directory, "keys", string.as_bytes(JWKS)))
+    result.unwrap(std.file.replace(directory, "keys", string.as_bytes(jwks)))
     (directory, take fs)
 }
 
@@ -954,12 +983,12 @@ fn oidc_rotates_public_keys(
 ) -> Result[(), String] waits {
     let (time, take h) = provide.clock(0, 1700000000000)
     let mut hand = take h
-    let (directory, take fs) = jwks_directory(tasks, real)
     let mut limits = site_defaults(time)
-    limits.oidc = Some(authority.KeyFile(directory, path: "keys", max_bytes: 4096, refresh_ms: 100))
+    limits.jwks = Some(JWKS)
     let harness = start_site_with(net, real, random, tasks, s3.bucket.spec(123), take limits)
     {
         let site = view harness.site
+        let directory = option.unwrap(harness.keys)
         let path = pack_path(PACK_NAME)
         assert(create(site, path, binary(WRITE_JWT), binary(PACK)).status == 201)
         assert(get(site, path, binary(RSA_JWT)).status == 401)
@@ -981,7 +1010,6 @@ fn oidc_rotates_public_keys(
         assert(get(site, path, binary(RSA_JWT)).status == 401)
     }
     let _ = finish_site(take harness)
-    let _ = std.task.cancel_join(take fs)
     Ok(())
 }
 
@@ -1467,13 +1495,11 @@ fn tiers(site: Site) waits {
 
 @test
 fn trust_tiers(clock: Clock, random: Random, tasks: Tasks, net: Net) -> Result[(), String] waits {
-    let (directory, take fs) = jwks_directory(tasks, clock)
     let mut limits = site_defaults(clock)
-    limits.oidc = Some(authority.KeyFile(directory, path: "keys", max_bytes: 4096, refresh_ms: 100))
+    limits.jwks = Some(JWKS)
     let harness = start_site_with(net, clock, random, tasks, s3.bucket.spec(123), take limits)
     tiers(harness.site)
     let _ = finish_site(take harness)
-    let _ = std.task.cancel_join(take fs)
     Ok(())
 }
 
@@ -1484,12 +1510,9 @@ fn namespace_write_authority(
     random: Random,
     tasks: Tasks,
 ) -> Result[(), String] waits {
-    let (directory, take fs) = jwks_directory(tasks, clock)
-    result.unwrap(std.file.replace(directory, "keys", string.as_bytes(TWO_KEY_JWKS)))
     let mut settings = site_defaults(clock)
     settings.retention.orphan_grace_ms = 60000
-    settings
-        .oidc = Some(authority.KeyFile(directory, path: "keys", max_bytes: 4096, refresh_ms: 100))
+    settings.jwks = Some(TWO_KEY_JWKS)
     let harness = start_site_with(net, clock, random, tasks, s3.bucket.spec(123), take settings)
     let body = binary(PACK)
     {
@@ -1520,16 +1543,14 @@ fn namespace_write_authority(
         }
     }
     assert_pack_writes(finish_site(take harness), 3)
-    let _ = std.task.cancel_join(take fs)
     Ok(())
 }
 
 @test
 fn tester_ceiling(net: Net, real: Clock, random: Random, tasks: Tasks) -> Result[(), String] waits {
-    let (directory, take fs) = jwks_directory(tasks, real)
     let mut limits = site_defaults(real)
     limits.testers[0].tier = Ephemeral
-    limits.oidc = Some(authority.KeyFile(directory, path: "keys", max_bytes: 4096, refresh_ms: 100))
+    limits.jwks = Some(JWKS)
     let harness = start_site_with(net, real, random, tasks, s3.bucket.spec(123), take limits)
     {
         let site = view harness.site
@@ -1549,7 +1570,6 @@ fn tester_ceiling(net: Net, real: Clock, random: Random, tasks: Tasks) -> Result
         )
     }
     let _ = finish_site(take harness)
-    let _ = std.task.cancel_join(take fs)
     Ok(())
 }
 
@@ -1612,9 +1632,8 @@ fn segment_grammar(
 fn ephemeral_ttl(net: Net, real: Clock, random: Random, tasks: Tasks) -> Result[(), String] waits {
     let (time, take h) = provide.clock(0, 1700000000000)
     let mut hand = take h
-    let (directory, take fs) = jwks_directory(tasks, real)
     let mut limits = site_defaults(time)
-    limits.oidc = Some(authority.KeyFile(directory, path: "keys", max_bytes: 4096, refresh_ms: 100))
+    limits.jwks = Some(JWKS)
     limits.retention.ephemeral_ttl_ms = 1000
     limits.retention.collect_ms = 60000
     limits.retention.catalog_ttl_ms = 604800000
@@ -1671,7 +1690,6 @@ fn ephemeral_ttl(net: Net, real: Clock, random: Random, tasks: Tasks) -> Result[
         assert(get(site, catalog_path(), t2).body == binary(CATALOG))
     }
     let report = finish_site(take harness)
-    let _ = std.task.cancel_join(take fs)
     for (ordinal, kept) in [(1u64, false), (2u64, false), (3u64, true)] {
         let present = match map.get(report.objects, object_key(ordinal)) {
             Some(_) => true,

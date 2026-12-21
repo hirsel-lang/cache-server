@@ -95,8 +95,8 @@ openssl pkey -inform DER -in builder.pk8 -pubout -outform DER |
   tail -c 32 | od -An -v -tx1 | tr -d ' \n'
 ```
 
-Copy [reader.hcfg](examples/reader.hcfg) into
-`${XDG_CONFIG_HOME:-$HOME/.config}/hirsel/config.hcfg`, or merge its `cache`
+Copy [reader.hdata](examples/reader.hdata) into
+`${XDG_CONFIG_HOME:-$HOME/.config}/hirsel/config.hdata`, or merge its `cache`
 field into your existing config. Set the HTTPS URL and the same public key as
 `builders`. Supply `HIRSEL_DEPOT_READ` from the read token. On the publishing
 machine also set `write_auth: Some(Bearer(Environment("HIRSEL_DEPOT_WRITE")))`

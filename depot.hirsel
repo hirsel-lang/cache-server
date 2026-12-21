@@ -246,16 +246,19 @@ fn unchanged_tag(value: Bytes, tag: String) -> bool {
     if text == "*" {
         return true
     }
-    let mut remaining = text
-    while let Some((before, after)) = std.string.split_once(remaining, ",") {
-        let trimmed = std.string.trim(before)
+    let n = string.byte_len(text)
+    let mut start = 0u64
+    loop {
+        let end = option.unwrap_or(std.string.find(text, start, ","), n)
+        let trimmed = std.string.trim(string.slice(text, start, end))
         if trimmed == tag || trimmed == "W/\(tag)" {
             return true
         }
-        remaining = after
+        if end == n {
+            return false
+        }
+        start = end + 1
     }
-    let trimmed = std.string.trim(remaining)
-    trimmed == tag || trimmed == "W/\(tag)"
 }
 
 fn holds(condition: Condition, current: Option[String]) -> bool {

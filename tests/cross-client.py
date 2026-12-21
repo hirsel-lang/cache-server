@@ -16,7 +16,7 @@ import tempfile
 import threading
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGE = "github.com/hirsel-lang/cache_server"
+PACKAGE = "hirsel.ai/cache_server"
 
 
 def hirsel(*args, cwd, env=None, capture=False, run_guest=False):
@@ -35,7 +35,7 @@ def hirsel(*args, cwd, env=None, capture=False, run_guest=False):
 def launch(scratch):
     package = scratch / "server"
     package.mkdir()
-    for path in [*ROOT.glob("*.hirsel"), ROOT / "hirsel.hcfg", ROOT / "hirsel.lock"]:
+    for path in [*ROOT.glob("*.hirsel"), ROOT / "hirsel.hdata", ROOT / "hirsel.lock"]:
         if path.name != "main.hirsel":
             shutil.copy(path, package)
     shutil.copytree(ROOT / "tests", package / "tests")
@@ -112,7 +112,7 @@ def remote_config(slot, base, public, key=None):
     trusted = f'["{public}"]' if public and key is None else "[]"
     signer = "None" if key is None else f"Some({json.dumps(str(key))})"
     write_auth = 'Some(Bearer(Environment("PROBE_WRITE")))' if key else "None"
-    config.joinpath("config.hcfg").write_text(
+    config.joinpath("config.hdata").write_text(
         f'user_v1.Config(routes: [], cache: Some(Remote(url: "{base}", '
         f'read_auth: Some(Bearer(Environment("PROBE_READ"))), write_auth: {write_auth}, '
         f'trusted: {trusted}, trusted_checkers: [], trusted_testers: [], verdict_epochs: [], signing_key: {signer}, settings: Some(RemoteSettings('
@@ -154,8 +154,8 @@ def prove(scratch, port, pem):
     public = spki[12:].hex()
     app = scratch / "app"
     app.mkdir()
-    app.joinpath("hirsel.hcfg").write_text(
-        'pkg_v1.Package(name: "local/depot_probe", version: "1.0.0", min_hirsel: "0.5.0", '
+    app.joinpath("hirsel.hdata").write_text(
+        'pkg_v1.Package(name: "local/depot_probe", version: "1.0.0", min_hirsel: "0.6.0", '
         'charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: '
         '[("std", Toolchain(package: "std", major: 1, authority: []))])\n'
     )
