@@ -19,10 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "hirsel.ai/cache_server"
 
 
-def hirsel(*args, cwd, env=None, capture=False, run_guest=False):
+def hirsel(*args, cwd, env=None, capture=False):
     command = ["hirsel", *map(str, args)]
-    if run_guest:
-        command = ["/bin/sh", "-c", 'exec "$@" 3>/dev/null 4>/dev/null', "hirsel", *command]
     result = subprocess.run(
         command, cwd=cwd, env=env, text=True,
         stdout=subprocess.PIPE if capture else None,
@@ -121,7 +119,7 @@ def remote_config(slot, base, public, key=None):
     )
 
 
-def compile_app(app, slot, *, command="run", publish=False, roots=None):
+def compile_app(app, slot, *, release=False, status=0, publish=False, roots=None):
     env = dict(os.environ, PROBE_READ="fixture-reader", XDG_CACHE_HOME=str(slot / "cache"),
                XDG_STATE_HOME=str(slot / "state"), XDG_CONFIG_HOME=str(slot / "config"))
     env.pop("HIRSEL_CACHE_DIR", None)
@@ -131,16 +129,14 @@ def compile_app(app, slot, *, command="run", publish=False, roots=None):
     if publish:
         env["PROBE_WRITE"] = "fixture-writer"
     binary = slot / "exe"
-    flags = ["--release", "--set", "build.root_limit=67108864"] if command == "release" else []
-    if flags:
-        command = "build"
+    flags = ["--release", "--set", "build.root_limit=67108864"] if release else []
     out = hirsel(
-        command, ".", *flags, "--json", "-o", binary,
-        cwd=app, env=env, capture=True, run_guest=command == "run",
+        "build", ".", *flags, "--json", "-o", binary,
+        cwd=app, env=env, capture=True,
     )
-    result = json.loads(out)["result"]
-    native = (result["build"] if command == "run" else result)["native"]
-    return binary.read_bytes(), native["compiled"]
+    ran = subprocess.run([binary]).returncode
+    assert ran == status, (ran, status)
+    return binary.read_bytes(), json.loads(out)["result"]["native"]["compiled"]
 
 
 def prove(scratch, port, pem):
@@ -161,6 +157,7 @@ def prove(scratch, port, pem):
         '[("std", Toolchain(package: "std", major: 1, authority: []))])\n'
     )
     app.joinpath("main.hirsel").write_text("pub fn main() -> Result[(), Exit] { Ok(()) }\n")
+    hirsel("lock", ".", cwd=app)
     tls = ssl.create_default_context(cadata=pem)
     direct = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     direct.connect()
@@ -203,20 +200,21 @@ def prove(scratch, port, pem):
     # Test recipe assembly in fresh stores and independent source directories.
     url = f"https://localhost:{port}"
     for command, status in (("build", 7), ("release", 8)):
+        options = dict(release=command == "release", status=status, roots=roots)
         app.joinpath("main.hirsel").write_text(
             f"pub fn main() -> Result[(), Exit] {{ Error(Exit(status: {status})) }}\n"
         )
         builder = scratch / f"{command}-writer"
         remote_config(builder, url, public, key)
-        built, compiled = compile_app(app, builder, command=command, publish=True, roots=roots)
+        built, compiled = compile_app(app, builder, publish=True, **options)
         assert compiled > 0, (command, compiled)
         consumer = scratch / f"{command}-reader"
         remote_config(consumer, url, public)
         other = consumer / "checkout"
         shutil.copytree(app, other, ignore=shutil.ignore_patterns(".hirsel*"))
-        reused, rebuilt = compile_app(other, consumer, command=command, roots=roots)
+        reused, rebuilt = compile_app(other, consumer, **options)
         assert rebuilt == 0 and built == reused, (command, rebuilt, built == reused)
-    print("Cold upload, ranged reads, and direct HTTPS reuse for run, build and release passed. "
+    print("Cold upload, ranged reads, and direct HTTPS reuse for build and release passed. "
           "All trusted readers compiled 0 and linked identical bytes. "
           "The untrusted reader rebuilt locally.")
 
