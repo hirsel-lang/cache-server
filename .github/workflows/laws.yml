@@ -16,8 +16,32 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@d79357e1803a2e467b1b305fddef380dac0c26b2
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@de81aaf202f6e4f8bf4fd2fd3b3295b92bf8b273
     with:
+      required: |-
+        hirsel.ai/cache_server@1/laws/bearer_authority
+        hirsel.ai/cache_server@1/laws/bucket_collection
+        hirsel.ai/cache_server@1/laws/catalog_budget_on_write
+        hirsel.ai/cache_server@1/laws/depot_protocol
+        hirsel.ai/cache_server@1/laws/duplicate_refreshes_orphan
+        hirsel.ai/cache_server@1/laws/ephemeral_ttl
+        hirsel.ai/cache_server@1/laws/failed_erase_keeps_charge
+        hirsel.ai/cache_server@1/laws/failed_store_retries
+        hirsel.ai/cache_server@1/laws/identical_uploads_share_one_reservation
+        hirsel.ai/cache_server@1/laws/namespace_write_authority
+        hirsel.ai/cache_server@1/laws/oidc_forward_clock_leeway
+        hirsel.ai/cache_server@1/laws/oidc_rotates_public_keys
+        hirsel.ai/cache_server@1/laws/refuses_overlong_ttl
+        hirsel.ai/cache_server@1/laws/refuses_wrong_signing_role
+        hirsel.ai/cache_server@1/laws/rejects_role_key_reuse
+        hirsel.ai/cache_server@1/laws/rejects_undersized_server_bytes
+        hirsel.ai/cache_server@1/laws/segment_grammar
+        hirsel.ai/cache_server@1/laws/signed_ingest
+        hirsel.ai/cache_server@1/laws/stalled_download_holds_pack_during_collection
+        hirsel.ai/cache_server@1/laws/stalled_upload_allows_independent_requests
+        hirsel.ai/cache_server@1/laws/tester_ceiling
+        hirsel.ai/cache_server@1/laws/trust_tiers
+        hirsel.ai/cache_server@1/laws/verdict_depot_protocol
       allow: '{".":"Dir,Net,Clock,Random,Stderr,Process,Tasks,Args,Secret,Cred"}'
       tests: . --grant Clock --grant Random --grant Tasks --grant Net
       checks: |
