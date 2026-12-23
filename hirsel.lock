@@ -23,7 +23,7 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/cache_server@1", LockRow(
             kind: Member(
-                version: "1.0.2",
+                version: "1.0.3",
                 dir: ".",
             ),
             edges: ["hirsel.ai/aws_sigv4@1", "hirsel.ai/s3@1", "runner@1", "std@1", "store@1"],

@@ -206,7 +206,7 @@ fn identities(b: Bytes, mut cursor: u64, end: u64) -> Option[u64] {
     Some(start)
 }
 
-// Rust serializes BTreeMap and BTreeSet in strictly increasing UTF-8 byte order.
+// The format writes map keys and set members in strictly increasing UTF-8 byte order.
 fn ordered_texts(b: Bytes, mut c: u64, end: u64, witnesses: bool) -> Option[()] {
     let count = number(b, mut c, end, 8)?
     let mut prior: Option[(u64, u64)] = None
