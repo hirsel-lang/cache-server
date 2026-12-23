@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/cache_server",
-    version: "1.0.3",
+    version: "1.0.4",
     min_hirsel: "0.6.0",
     description: Some("Signed .hpack artifact depot Place for Hirsel."),
     topics: Some(["cache", "hpack", "artifacts", "depot", "storage"]),
@@ -18,9 +18,9 @@ pkg_v1.Package(
             "s3",
             Published(
                 package: "hirsel.ai/s3",
-                major: 1,
-                root: "sha256:76999cd25f5887185b76f6d44899bb22549a6ffae3c2d271093e12da171df4d5",
-                locator: Git(url: "https://github.com/hirsel-lang/s3", rev: "4b71d999f778714baac4915fd21eff5c69e8e74b", reference: None, dir: None),
+                major: 2,
+                root: "sha256:81f448cef1cc2f44bfdb6cdd1dedfa0d03ac834451662d5ffbeac4534804098d",
+                locator: Git(url: "https://github.com/hirsel-lang/s3", rev: "dd94ed55bdd0a826a05966ce2ed04a3faf8ffacc", reference: None, dir: None),
                 authority: [Net, Clock, Random, Tasks, Secret, Cred],
             ),
         ),

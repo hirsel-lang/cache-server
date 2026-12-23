@@ -703,7 +703,7 @@ fn stream_pack(
     } else {
         Span(lo, end - 1)
     }
-    let Ok(Ready(part, take opened)) = s3.open(opener, key, want, deadline) else {
+    let Ok(Ready(part, take opened)) = s3.open(opener, key, want, Latest, deadline) else {
         let _ = channel.try_send(reply, empty(503))
         return
     }
