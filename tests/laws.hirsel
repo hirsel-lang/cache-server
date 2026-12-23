@@ -258,7 +258,7 @@ fn serve(take job: Job) -> Result[(), place.Error] waits {
         store.object_authority(take ledger, "bucket", 30000),
         bucket_time,
         random,
-        take opening,
+        opening,
     ) {
         Ok(take db) => take db,
         Error(store.Refusal(error: take problem, ..)) => result.unwrap(Error(take problem)),

@@ -355,7 +355,7 @@ fn serve(
         store.object_authority(take metadata, "bucket", cfg.object_ms),
         clock,
         random,
-        take opening,
+        opening,
     )
         ?=> |store.Refusal(..)| Exit(status: 74)
     let (take listener, _) = host.listen(net, address, cfg.backlog) ?=> |_| Exit(status: 74)
