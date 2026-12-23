@@ -603,6 +603,8 @@ fn refuses_unsigned(site: Site) waits {
 
 @test
 fn signed_ingest(clock: Clock, random: Random, tasks: Tasks, net: Net) -> Result[(), String] waits {
+    assert(hpack.builder_id(binary(PUBLIC_KEY)) == BUILDER)
+    assert(hpack.builder_id(binary(TESTER_KEY)) == TESTER_ID)
     let report = exercise(net, clock, random, tasks, refuses_unsigned)
     assert_pack_writes(report, 1)
     Ok(())

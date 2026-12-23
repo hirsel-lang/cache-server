@@ -94,15 +94,8 @@ pub fn digest(b: Bytes) -> String {
     "\(hash:x)"
 }
 
-fn signer_id(key: Bytes) -> Inline[u8, 32] {
-    // ContentHash::of_parts length-frames the domain and the key as u64 LE.
-    let domain = string.as_bytes("hirsel.builder-key.v1")
-    let mut b: Bytes = list.with_capacity(16 + list.len(domain) + list.len(key))
-    list.put_word_le(mut b, list.len(domain))
-    list.append(mut b, domain)
-    list.put_word_le(mut b, list.len(key))
-    list.append(mut b, key)
-    std.sha256.hash(b)
+fn signer_id(key: Bytes) -> Inline[u8, 32] noalloc {
+    std.digest.domain_hash(string.as_bytes("hirsel.builder-key.v1"), key)
 }
 
 pub fn builder_id(key: Bytes) -> String {
