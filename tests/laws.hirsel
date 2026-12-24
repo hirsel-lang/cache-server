@@ -846,6 +846,8 @@ fn failed_erase_keeps_charge(
     assert(create(harness.site, second, writer_token(), binary(ORPHAN)).status == 201)
     clock.set_wall(mut hand, 1700000000450)
     clock.advance_to(mut hand, 450000000)
+    // The clock allows one sweep, so do not read while it chooses its packs.
+    result.unwrap(s3.sim.requested(harness.bucket.endpoint, "DELETE", later, 1))
     until_absent(harness.site, second)
     assert(get(harness.site, first, reader_token()).status == 404)
     assert(create(harness.site, second, writer_token(), binary(ORPHAN)).status == 201)
@@ -1307,7 +1309,10 @@ fn stalled_download_holds_pack_during_collection(
     let mut clock_hand = take hand
     let mut bucket = s3.bucket.spec(123)
     hold(mut bucket, "GET", 1, 3)
-    let harness = start_site_with(net, real, random, tasks, take bucket, site_defaults(time))
+    let mut limits = site_defaults(time)
+    // The bucket's own clock can pass the default limit while the reply is held.
+    limits.retention.object_ms = 3600000
+    let harness = start_site_with(net, real, random, tasks, take bucket, take limits)
     let site: Site = clone(harness.site)
     let path = pack_path(PACK_NAME)
     let orphan = pack_path(ORPHAN_NAME)
@@ -1319,6 +1324,7 @@ fn stalled_download_holds_pack_during_collection(
     assert(call(site, "HEAD", path, reader_token(), [], b"").status == 200)
     clock.set_wall(mut clock_hand, 1700000000450)
     clock.advance_to(mut clock_hand, 450000000)
+    result.unwrap(s3.sim.requested(harness.bucket.endpoint, "DELETE", object_key(2), 1))
     until_absent(site, orphan)
     assert(call(site, "HEAD", path, reader_token(), [], b"").status == 200)
     assert(
@@ -1327,6 +1333,7 @@ fn stalled_download_holds_pack_during_collection(
     let fetched = result.unwrap(task.join(take pending))
     assert(fetched.status == 200 && fetched.body == binary(PACK))
     clock.advance_to(mut clock_hand, 550000000)
+    result.unwrap(s3.sim.requested(harness.bucket.endpoint, "DELETE", object_key(1), 1))
     until_absent(site, path)
     let report = finish_site(take harness)
     applied_before(report, object_key(3), "GET", object_key(1))
