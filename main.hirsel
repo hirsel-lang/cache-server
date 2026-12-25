@@ -342,13 +342,7 @@ fn serve(
         let mut raw: Bytes = list.with_capacity(16)
         host.random(random, mut raw)
         let attempt = store.AttemptId(lo: list.word_le(raw, 0), hi: list.word_le(raw, 8))
-        opening
-            .claim_auth = Some(store.ClaimAuth(
-            expect: None,
-            expect_progress: None,
-            attempt,
-            class: Adopt,
-        ))
+        opening.claim_auth = Some(store.ClaimAuth(attempt, mode: Adopt(None)))
     }
     let db = store.open_authority(
         tasks,
