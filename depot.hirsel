@@ -1049,7 +1049,7 @@ fn collect_pack(
     mut cursor: Option[String],
     now: u64,
 ) -> Result[bool, Error] waits {
-    let Some(index) = idle(workers) else {
+    let Some(first) = idle(workers) else {
         return Ok(false)
     }
     let reader = store.reader(d.db) ?=> |_| Storage
@@ -1061,6 +1061,7 @@ fn collect_pack(
     }
     let mut packs = store.scan(reader, store.snapshot(d.db), d.tables.packs, start, Unbounded)
         ?=> |_| Storage
+    let mut index = first
     while let Some((take key, take row)) = store.next(reader, mut packs) ?=> |_| Storage {
         // The refreshed snapshot may hold a pack saved after this sweep started.
         let expired = now >= row.saved_ms
@@ -1076,7 +1077,10 @@ fn collect_pack(
                 Removing(take key, take row, None),
                 EraseObject(take object),
             )
-            return Ok(false)
+            let Some(next) = idle(workers) else {
+                return Ok(false)
+            }
+            index = next
         }
     }
     Ok(true)
@@ -1118,7 +1122,7 @@ pub fn run(
         let child = task.spawn(tasks, bytes 262144, take job, worker)
         list.push(mut workers, Worker(inbox: take to, child: take child, active: None))
     }
-    let mut pending: List[Request] = list.with_capacity(queue)
+    let mut pending: List[Option[Request]] = list.with_capacity(queue)
     let mut collecting = false
     let mut sweep_ms = 0u64
     let mut cursor: Option[String] = None
@@ -1138,14 +1142,15 @@ pub fn run(
                                 send_answer(waiting.result, Error(Storage))
                             }
                         }
-                        let mut i = 0u64
-                        while i < list.len(pending) {
-                            let waiting = std.list.remove(mut pending, i)
+                        let mut write = 0u64
+                        for i in 0u64 .. list.len(pending) {
+                            let waiting = option.unwrap(replace(mut pending[i], None))
                             if let Some(take deferred) = service(mut d, mut workers, take waiting) {
-                                std.list.insert(mut pending, i, take deferred)
-                                i += 1
+                                pending[write] = Some(take deferred)
+                                write += 1
                             }
                         }
+                        list.truncate(mut pending, write)
                     }
                 },
                 Stopped => fail("cache-server: object worker stopped"),
@@ -1190,7 +1195,7 @@ pub fn run(
                     if list.len(pending) == queue {
                         send_answer(waiting.result, Error(Storage))
                     } else {
-                        list.push(mut pending, take waiting)
+                        list.push(mut pending, Some(take waiting))
                     }
                 }
             },

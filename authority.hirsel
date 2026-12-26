@@ -242,12 +242,14 @@ pub fn authenticate(policy: Policy, req: std.http.Request, r: Region, now: u64) 
     let Ok(Some(token)) = std.http.bearer_token(req) else {
         return None
     }
-    let tag = std.hmac.sha256(token, b"hirsel.cache-server.bearer.v1")
-    if token_matches(tag, policy.write_token) {
-        return Some(Write)
-    }
-    if token_matches(tag, policy.read_token) {
-        return Some(Read)
+    if policy.write_token != None || policy.read_token != None {
+        let tag = std.hmac.sha256(token, b"hirsel.cache-server.bearer.v1")
+        if token_matches(tag, policy.write_token) {
+            return Some(Write)
+        }
+        if token_matches(tag, policy.read_token) {
+            return Some(Read)
+        }
     }
     let Some(oidc) = view policy.oidc else {
         return None

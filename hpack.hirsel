@@ -138,12 +138,18 @@ fn verified_seal(b: Bytes, key: Bytes, index: u64, auth: u64, tail: u64) -> Resu
     if raw != list.slice(b, tail + 24, tail + 56) {
         return Error(Digest)
     }
-    let mut message: Bytes = clone(b"hirsel.pack.v2\x00")
-    list.extend(mut message, raw)
+    let mut message: Inline[u8, 47] = [0u8; 47]
+    let prefix = b"hirsel.pack.v2\x00"
+    for i in 0u64 .. 15 {
+        message[i] = prefix[i]
+    }
+    for i in 0u64 .. 32 {
+        message[15 + i] = root[i]
+    }
     if ed25519.weak_point(key)
         || !ed25519.verify(
             key,
-            message,
+            bytebuf.view_inline(message, 0, 47),
             list.slice(b, entry + AUTH_ENTRY, entry + AUTH_ENTRY + 64),
         ) {
         return Error(Signature)
@@ -387,7 +393,7 @@ pub fn verify(b: Bytes, key: Bytes, catalog: bool) -> Result[Verified, Error] {
                 Listing(name: name(b, row + 8), size: listed_size, index: start),
             )
         } else if kind == BLOB {
-            if byte_order(b, row + 8, hash_at, 32) != 0 {
+            if list.slice(b, row + 8, row + 40) != list.slice(b, hash_at, hash_at + 32) {
                 return Error(Digest)
             }
         } else if kind == RECORD {
