@@ -127,6 +127,7 @@ type Tables: shareable + send {
 
 pub opaque type Depot {
     db: store.Db,
+    reader: Box[store.Reader],
     tables: Tables,
     policy: Policy,
     random: Random,
@@ -181,8 +182,10 @@ pub fn open(
     let tables = schema(mut declaration)?
     let ticket = store.seal(mut owned, take declaration)?
     store.durable(mut owned, ticket)?
+    let reader = store.reader(owned)?
     Ok(Depot(
         db: take owned,
+        reader: box.new(take reader),
         tables: take tables,
         policy: clone(policy),
         random,
@@ -527,8 +530,7 @@ fn span_or_full(range: Option[(u64, u64)], size: u64) -> (u64, u64) noalloc {
 }
 
 fn read_pack(d: Depot, name: String) -> Result[Option[Pack], Error] waits {
-    let reader = store.reader(d.db) ?=> |_| Storage
-    Ok(store.get(reader, store.snapshot(d.db), d.tables.packs, name) ?=> |_| Storage)
+    Ok(store.get(d.reader, store.snapshot(d.db), d.tables.packs, name) ?=> |_| Storage)
 }
 
 fn read_catalog(
@@ -540,10 +542,9 @@ fn read_catalog(
     if_range: Option[Bytes],
     now: u64,
 ) -> Result[Answer, Error] waits {
-    let reader = store.reader(d.db) ?=> |_| Storage
     let Some(
         row,
-    ) = store.get(reader, store.snapshot(d.db), d.tables.catalogs, key) ?=> |_| Storage else {
+    ) = store.get(d.reader, store.snapshot(d.db), d.tables.catalogs, key) ?=> |_| Storage else {
         return Ok(empty(404))
     }
     if lapsed(d.policy.ephemeral_ttl_ms, key, row.saved_ms, now) {
@@ -650,13 +651,12 @@ fn remove_pack(mut d: Depot, key: String, row: Pack) -> Result[(), Error] waits 
 }
 
 fn collect_catalogs(mut d: Depot, now: u64) -> Result[(), Error] waits {
-    let reader = store.reader(d.db) ?=> |_| Storage
     let snap = store.snapshot(d.db)
-    let mut catalogs = store.scan(reader, snap, d.tables.catalogs, Unbounded, Unbounded)
+    let mut catalogs = store.scan(d.reader, snap, d.tables.catalogs, Unbounded, Unbounded)
         ?=> |_| Storage
     let mut candidates: List[(u64, String, u64)] = list.new()
     let mut catalog_bytes = 0u64
-    while let Some((take key, take row)) = store.next(reader, mut catalogs) ?=> |_| Storage {
+    while let Some((take key, take row)) = store.next(d.reader, mut catalogs) ?=> |_| Storage {
         let size = list.len(row.body)
         let Some(total) = int.checked_add(catalog_bytes, size) else {
             return Error(Quota)
@@ -842,6 +842,84 @@ fn dispatch(mut slot: Worker, take status: Active, take job: Transfer) {
     slot.active = Some(take status)
 }
 
+type Pending {
+    items: Deque[Request],
+    check_at: u64,
+}
+
+fn recheck_pack(request: Request) -> bool noalloc {
+    match request.query {
+        Read(PackPath(namespace, _), ..) => !std.string.starts_with(namespace, "m/"),
+        _ => false,
+    }
+}
+
+cold fn enqueue(mut pending: Pending, take item: Request) {
+    if deque.len(pending.items) == deque.capacity(pending.items) {
+        send_answer(item.result, Error(Storage))
+        return
+    }
+    pending.check_at = if recheck_pack(item) {
+        0u64
+    } else {
+        order.min(pending.check_at, item.deadline)
+    }
+    deque.push_back(mut pending.items, take item)
+}
+
+fn timeout(reply: Sender[Answer]) {
+    let _ = channel.try_send(reply, empty(504))
+}
+
+fn expire_pending(mut d: Depot, mut workers: List[Worker], mut pending: Pending, now: u64) waits {
+    pending.check_at = int.U64_MAX
+    for _i in 0u64 .. deque.len(pending.items) {
+        let item = option.unwrap(deque.pop_front(mut pending.items))
+        if now >= item.deadline {
+            timeout(item.result)
+        } else if recheck_pack(item) {
+            if let Some(take waiting) = service(mut d, mut workers, take item) {
+                enqueue(mut pending, take waiting)
+            }
+        } else {
+            enqueue(mut pending, take item)
+        }
+    }
+}
+
+cold fn drain(mut d: Depot, mut workers: List[Worker], mut pending: Pending) waits {
+    let mut now = host.mono_ns(d.clock)
+    let mut blocked = 0u64
+    let mut available = idle(workers) != None
+    while available && blocked < deque.len(pending.items) {
+        let item = option.unwrap(deque.pop_front(mut pending.items))
+        if now >= item.deadline {
+            timeout(item.result)
+        } else {
+            if let Some(take waiting) = service(mut d, mut workers, take item) {
+                deque.push_back(mut pending.items, take waiting)
+                blocked += 1
+            } else {
+                available = idle(workers) != None
+            }
+            now = host.mono_ns(d.clock)
+        }
+    }
+    if deque.is_empty(pending.items) {
+        pending.check_at = int.U64_MAX
+        return
+    }
+    if blocked < deque.len(pending.items) {
+        for _i in 0u64 .. blocked {
+            let item = option.unwrap(deque.pop_back(mut pending.items))
+            deque.push_front(mut pending.items, take item)
+        }
+    }
+    if now >= pending.check_at {
+        expire_pending(mut d, mut workers, mut pending, now)
+    }
+}
+
 fn service(
     mut d: Depot,
     mut workers: List[Worker],
@@ -850,7 +928,7 @@ fn service(
     let Request(query: take query, deadline, result: take reply) = take request
     let now = host.mono_ns(d.clock)
     if now >= deadline {
-        send_answer(reply, Ok(empty(504)))
+        timeout(reply)
         return None
     }
     let budget = order.min(d.policy.object_ms, (deadline - now) / 1000000)
@@ -1052,17 +1130,16 @@ fn collect_pack(
     let Some(first) = idle(workers) else {
         return Ok(false)
     }
-    let reader = store.reader(d.db) ?=> |_| Storage
     // Reopen at the last claimed key on a fresh snapshot. A failed S3
     // erase keeps its charge and is retried in the next sweep.
     let start: store.Bound[String] = match cursor {
         Some(last) => Excluded(clone(last)),
         None => Unbounded,
     }
-    let mut packs = store.scan(reader, store.snapshot(d.db), d.tables.packs, start, Unbounded)
+    let mut packs = store.scan(d.reader, store.snapshot(d.db), d.tables.packs, start, Unbounded)
         ?=> |_| Storage
     let mut index = first
-    while let Some((take key, take row)) = store.next(reader, mut packs) ?=> |_| Storage {
+    while let Some((take key, take row)) = store.next(d.reader, mut packs) ?=> |_| Storage {
         // The refreshed snapshot may hold a pack saved after this sweep started.
         let expired = now >= row.saved_ms
             && lapsed(d.policy.ephemeral_ttl_ms, key, row.saved_ms, now)
@@ -1122,7 +1199,7 @@ pub fn run(
         let child = task.spawn(tasks, bytes 262144, take job, worker)
         list.push(mut workers, Worker(inbox: take to, child: take child, active: None))
     }
-    let mut pending: List[Option[Request]] = list.with_capacity(queue)
+    let mut pending = box.new(Pending(items: deque.with_capacity(queue), check_at: int.U64_MAX))
     let mut collecting = false
     let mut sweep_ms = 0u64
     let mut cursor: Option[String] = None
@@ -1142,15 +1219,9 @@ pub fn run(
                                 send_answer(waiting.result, Error(Storage))
                             }
                         }
-                        let mut write = 0u64
-                        for i in 0u64 .. list.len(pending) {
-                            let waiting = option.unwrap(replace(mut pending[i], None))
-                            if let Some(take deferred) = service(mut d, mut workers, take waiting) {
-                                pending[write] = Some(take deferred)
-                                write += 1
-                            }
+                        if !deque.is_empty(pending.items) {
+                            drain(mut d, mut workers, mut pending)
                         }
-                        list.truncate(mut pending, write)
                     }
                 },
                 Stopped => fail("cache-server: object worker stopped"),
@@ -1192,11 +1263,7 @@ pub fn run(
         match channel.receive_until(requests, until) {
             Ok(Serve(take request)) if !stopping => {
                 if let Some(take waiting) = service(mut d, mut workers, take request) {
-                    if list.len(pending) == queue {
-                        send_answer(waiting.result, Error(Storage))
-                    } else {
-                        list.push(mut pending, Some(take waiting))
-                    }
+                    enqueue(mut pending, take waiting)
                 }
             },
             Ok(Admit(take reply)) if !stopping => {
@@ -1213,7 +1280,7 @@ pub fn run(
             },
             Ok(Stop) => {
                 stopping = true
-                list.clear(mut pending)
+                pending.items = deque.new()
             },
             Error(Closed) => break,
             _ => (),
