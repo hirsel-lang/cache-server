@@ -20,7 +20,7 @@ pkg_v1.Package(
                 package: "hirsel.ai/s3",
                 major: 2,
                 root: "sha256:46e0c32c85cd8f76ddcbd014c033f8b71a01b6ce65b453576a3bee05d1fa391d",
-                locator: Git(url: "https://github.com/hirsel-lang/s3", rev: "4ef0216c", reference: None, dir: None),
+                locator: Git(url: "https://github.com/hirsel-lang/s3", rev: "4ef0216ce7a32c2230c48363975cefa8b3f46185", reference: None, dir: None),
                 authority: [Net, Clock, Random, Tasks, Secret, Cred],
             ),
         ),
