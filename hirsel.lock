@@ -80,7 +80,7 @@ pkg_v1.Lock(
             kind: Published(
                 version: "2.0.7",
                 root: "sha256:46e0c32c85cd8f76ddcbd014c033f8b71a01b6ce65b453576a3bee05d1fa391d",
-                source: Via("runner@1"),
+                source: Git(url: "https://github.com/hirsel-lang/s3", rev: "f9e348aff1e7aeecf62a65928083c06c124c654c"),
             ),
             edges: ["hirsel.ai/aws_sigv4@1", "std@1"],
         )),
