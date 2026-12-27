@@ -18,8 +18,8 @@ jobs:
   laws:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@2539bbe784d09a2adb3938eebacefaf711d8a0f7
     with:
-      seed: bootstrap-e53f1099
-      seed-sha256: 923385bab5cdf76405d241393de6a2aa6586e42a5abf4c587daec54620f95083
+      seed: bootstrap-4f231391
+      seed-sha256: 2d0086899d30a07aa77e17df15362ae5a5f3e9dd6b9441f4aaa0bdb31fee7f71
       required: |-
         hirsel.ai/cache_server@1/laws/tenant_namespace_isolation
         hirsel.ai/cache_server@1/laws/bearer_authority

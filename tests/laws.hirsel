@@ -1154,7 +1154,10 @@ fn rejects_role_key_reuse(
     let (take result, _) = finish(take harness)
     match take result {
         Error(Configuration) => Ok(()),
-        _ => Error("the Depot started with the same key in both roles"),
+        Ok(_)
+            | Error(
+                Store(_) | Http(_) | Child,
+            ) => Error("the Depot started with the same key in both roles"),
     }
 }
 
@@ -1171,7 +1174,10 @@ fn rejects_undersized_server_bytes(
     let (take result, _) = finish(take harness)
     match take result {
         Error(Configuration) => Ok(()),
-        _ => Error("the Depot started with server_bytes < connections * handler_bytes"),
+        Ok(_)
+            | Error(
+                Store(_) | Http(_) | Child,
+            ) => Error("the Depot started with server_bytes < connections * handler_bytes"),
     }
 }
 
@@ -1673,7 +1679,8 @@ fn refuses_overlong_ttl(
     let (take ended, _) = finish(take harness)
     match take ended {
         Error(Configuration) => Ok(()),
-        _ => Error("ephemeral retention exceeded seven days"),
+        Ok(_)
+            | Error(Store(_) | Http(_) | Child) => Error("ephemeral retention exceeded seven days"),
     }
 }
 

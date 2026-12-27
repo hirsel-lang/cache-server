@@ -16,7 +16,7 @@ pub fn cross_server(
     loop {
         match stdin.try_read(input, mut scratch) {
             Ok(None) => host.sleep_until(c, host.mono_ns(c) + 50000000u64),
-            _ => break,
+            Ok(Some(_)) | Error(_) => break,
         }
     }
     let _ = finish_site(take harness)

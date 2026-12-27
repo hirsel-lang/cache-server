@@ -206,7 +206,7 @@ fn settle[R](
             Ok(take value)
         },
         Ok(Aborted(store.Undone(value: take value, ..))) => Error(take value),
-        _ => Error(Storage),
+        Ok(Failed(..) | Refused(..) | Stopped(..)) | Error(_) => Error(Storage),
     }
 }
 
@@ -334,7 +334,7 @@ fn replace_catalog(
     let existing = store.fetch(tx, t.catalogs, key) ?=> |_| Storage
     let current: Option[String] = match view existing {
         Some(old) if !lapsed(ttl, key, old.saved_ms, row.saved_ms) => Some(clone(old.digest)),
-        _ => None,
+        None | Some(_) => None,
     }
     if !holds(precondition, current) {
         return Error(ConditionFailed)
@@ -756,7 +756,7 @@ fn erase(mut client: s3.Client, key: String, object_ms: u64) -> TransferResult w
     match s3.erase(mut client, key, until) {
         Ok(()) => Erased,
         Error(NotFound) => Erased,
-        _ => Failed,
+        Error(Fatal(..) | Retriable(..) | Uncertain(..) | TooLarge | Precondition) => Failed,
     }
 }
 
@@ -828,7 +828,7 @@ fn busy(workers: List[Worker], key: String, include_reads: bool) -> bool {
             Some(Reading(name)) if include_reads && name == key => return true,
             Some(Writing(name, _, _)) if name == key => return true,
             Some(Removing(name, _, _)) if name == key => return true,
-            _ => (),
+            None | Some(Reading(..) | Writing(..) | Removing(..)) => (),
         }
     }
     false
@@ -850,7 +850,7 @@ type Pending {
 fn recheck_pack(request: Request) -> bool noalloc {
     match request.query {
         Read(PackPath(namespace, _), ..) => !std.string.starts_with(namespace, "m/"),
-        _ => false,
+        Read(CatalogPath(..), ..) | Upload(..) => false,
     }
 }
 
@@ -941,7 +941,7 @@ fn service(
                     Some(take row),
                 ) if row.state == Ready
                     && !lapsed(d.policy.ephemeral_ttl_ms, key, row.saved_ms, at_ms) => take row,
-                Ok(_) => {
+                Ok(None | Some(_)) => {
                     send_answer(reply, Ok(empty(404)))
                     return None
                 },
@@ -1066,7 +1066,7 @@ fn service(
             )
             let _ = take slot
         },
-        _ => send_answer(reply, Error(ConditionFailed)),
+        Upload(PackPath(..), Match(_), ..) => send_answer(reply, Error(ConditionFailed)),
     }
     None
 }
@@ -1094,7 +1094,7 @@ fn complete(
                     let _ = remove_pack(mut d, key, row)
                     Error(Storage)
                 },
-                _ => {
+                ReadDone | Failed => {
                     let _ = set_pack(mut d, key, row, Retired)
                     Error(Storage)
                 },
@@ -1283,7 +1283,7 @@ pub fn run(
                 pending.items = deque.new()
             },
             Error(Closed) => break,
-            _ => (),
+            Ok(Serve(_) | Admit(_) | Wake) | Error(Empty) => (),
         }
     }
     for take slot in take workers {
