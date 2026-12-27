@@ -21,6 +21,7 @@ jobs:
       seed: bootstrap-e53f1099
       seed-sha256: 923385bab5cdf76405d241393de6a2aa6586e42a5abf4c587daec54620f95083
       required: |-
+        hirsel.ai/cache_server@1/laws/tenant_namespace_isolation
         hirsel.ai/cache_server@1/laws/bearer_authority
         hirsel.ai/cache_server@1/laws/bucket_collection
         hirsel.ai/cache_server@1/laws/catalog_budget_on_write
