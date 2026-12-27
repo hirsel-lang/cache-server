@@ -15,6 +15,11 @@ type TesterSettings: codec {
     tier: String,
 }
 
+type TenantSettings: codec {
+    tenant: String,
+    credential: String,
+}
+
 type Settings: codec {
     listen: String,
     backlog: u16,
@@ -31,6 +36,7 @@ type Settings: codec {
     adopt_store: bool,
     builders: List[String],
     trusted_testers: List[TesterSettings],
+    tenants: List[TenantSettings],
     oidc: Option[OidcSettings],
     static_read: bool,
     static_write: bool,
@@ -177,6 +183,15 @@ fn policy(
         }
         list.push(mut testers, place.TesterKey(public: decode_key(tester.key)?, tier))
     }
+    let mut tenants: List[authority.Tenant] = list.with_capacity(list.len(cfg.tenants))
+    for take tenant in clone(cfg.tenants) {
+        let TenantSettings(tenant: take id, credential: take credential) = take tenant
+        if !authority.tenant_id(id) {
+            return Error(invalid)
+        }
+        let tag = authority.credential_tag(decode_key(credential)?) ?=> |_| invalid
+        list.push(mut tenants, authority.Tenant(id: take id, tag))
+    }
     let mut http = std.http.defaults()
     http.sockets_max = cfg.connections
     http.http_max = cfg.connections
@@ -184,7 +199,12 @@ fn policy(
     http.ip_sockets_max = cfg.connections
     http.handler_bytes = cfg.handler_bytes
     Ok(place.Config(
-        auth: authority.Policy(read_token: reader, write_token: writer, oidc: take oidc),
+        auth: authority.Policy(
+            read_token: reader,
+            write_token: writer,
+            tenants: take tenants,
+            oidc: take oidc,
+        ),
         builders: take builders,
         trusted_testers: take testers,
         http: take http,

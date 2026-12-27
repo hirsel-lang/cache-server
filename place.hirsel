@@ -73,13 +73,20 @@ fn segment(value: String) -> bool noalloc {
     true
 }
 
-// All segments have already passed the raw grammar.
-fn depot_space(space: String) -> bool noalloc {
-    space == "m" || std.string.starts_with(space, "e/")
+fn tenant_space(space: String) -> bool {
+    let Some((root, id)) = std.string.rsplit_once(space, "/") else {
+        return false
+    }
+    root == "t" && authority.tenant_id(string.from(id))
 }
 
-// Paths are m/p/<sha256>, m/c/<key-id>/<scope>, e/<ns>/p/<sha256> and
-// e/<ns>/c/<key-id>/<scope>, where <ns> is one or more segments. Parsing the
+// All segments have already passed the raw grammar.
+fn depot_space(space: String) -> bool {
+    space == "m" || std.string.starts_with(space, "e/") || tenant_space(space)
+}
+
+// Paths are m/p/<sha256>, m/c/<key-id>/<scope>, e/<ns>/p/<sha256>,
+// e/<ns>/c/<key-id>/<scope>, and t/<tenant>/ equivalents. Parsing the
 // raw path keeps percent-escapes out of the grammar: a bad segment is 400, a
 // well-formed path naming no object is 404.
 fn target(req: std.http.Request) -> Result[depot.Target, u16] {
@@ -120,16 +127,21 @@ fn target(req: std.http.Request) -> Result[depot.Target, u16] {
     Error(404)
 }
 
-// T2 writes m/; every credential reads it. T1 reads and writes only the
-// e/<ns>/ bound to its credential. The client's own claims never widen this.
+// T2 writes m/; every static credential reads it. T1 reads and writes only the
+// e/<ns>/ bound to its OIDC credential. Tenant credentials read and write only
+// their exact t/<tenant>/ namespace. The client's path never widens this.
 fn permitted(access: authority.Access, path: depot.Target, write: bool) -> bool {
     let namespace = depot.prefix(path)
     if namespace == "m/" {
-        return !write || access == Write
+        return match access {
+            Tenant(_) => false,
+            Read | Write | Ephemeral(_) => !write || access == Write,
+        }
     }
     match access {
         Ephemeral(bound) => namespace == "e/\(bound)/",
-        _ => false,
+        Tenant(bound) => namespace == "t/\(bound)/",
+        Read | Write => false,
     }
 }
 
@@ -360,6 +372,7 @@ fn handle(
 ) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let head = std.http.method(req) == b"HEAD"
     let write = std.http.method(req) == b"PUT"
+    let delete = std.http.method(req) == b"DELETE"
     let Some(access) = authority.authenticate(state.auth, req, r, host.wall_ms(state.clock)) else {
         return response(req, depot.empty(401), head)
     }
@@ -369,6 +382,9 @@ fn handle(
     }
     if !permitted(access, path, write) {
         return response(req, depot.empty(403), head)
+    }
+    if delete {
+        return response(req, depot.empty(405), head)
     }
     let deadline = std.http.handler_deadline(req)
     let query = if write {
@@ -416,8 +432,8 @@ fn handle(
 
 fn make_routes() -> Result[std.router.Router[State], Error] {
     let mut routes: std.router.Builder[State] = std.router.builder()
-    for method in ["GET", "HEAD", "PUT"] {
-        for space in ["/m/{rest...}", "/e/{rest...}"] {
+    for method in ["GET", "HEAD", "PUT", "DELETE"] {
+        for space in ["/m/{rest...}", "/e/{rest...}", "/t/{rest...}"] {
             let mut route = std.router.raw(handle)
             if method == "GET" {
                 route.stream_bytes = Some(STREAM_BYTES)
@@ -553,6 +569,38 @@ pub fn prepare(take config: Config, lanes: u64) -> Result[Prepared, Error] {
     if let Some(token) = config.auth.read_token {
         if config.auth.write_token == Some(token) {
             return Error(Configuration)
+        }
+    }
+    let mut tenant_ids: std.set.Set[String] = std.set.new()
+    let mut tenant_tags: List[Inline[u8, 32]] = list.new()
+    for tenant in config.auth.tenants {
+        if !authority.tenant_id(tenant.id) || !std.set.insert(mut tenant_ids, clone(tenant.id)) {
+            return Error(Configuration)
+        }
+        for prior in tenant_tags {
+            if std.hmac.equal(
+                bytebuf.view_inline(prior, 0, 32),
+                bytebuf.view_inline(tenant.tag, 0, 32),
+            ) {
+                return Error(Configuration)
+            }
+        }
+        list.push(mut tenant_tags, tenant.tag)
+        if let Some(read) = config.auth.read_token {
+            if std.hmac.equal(
+                bytebuf.view_inline(read, 0, 32),
+                bytebuf.view_inline(tenant.tag, 0, 32),
+            ) {
+                return Error(Configuration)
+            }
+        }
+        if let Some(write) = config.auth.write_token {
+            if std.hmac.equal(
+                bytebuf.view_inline(write, 0, 32),
+                bytebuf.view_inline(tenant.tag, 0, 32),
+            ) {
+                return Error(Configuration)
+            }
         }
     }
     let mut ids: std.set.Set[String] = std.set.new()

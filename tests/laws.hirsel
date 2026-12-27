@@ -177,6 +177,7 @@ type SiteSettings: send {
     retention: depot.Policy,
     jwks: Option[String],
     testers: List[place.TesterKey],
+    tenants: List[authority.Tenant],
     server_bytes: u64,
 }
 
@@ -194,6 +195,7 @@ fn site_defaults(clock: Clock) -> SiteSettings {
         ),
         jwks: None,
         testers: [place.TesterKey(public: binary(TESTER_KEY), tier: Sentinel)],
+        tenants: [],
         server_bytes: 134217728,
     )
 }
@@ -289,6 +291,7 @@ fn serve(take job: Job) -> Result[(), place.Error] waits {
     let policy = authority.Policy(
         read_token: Some(result.unwrap(authority.token_tag(reader))),
         write_token: Some(result.unwrap(authority.token_tag(writer))),
+        tenants: clone(settings.tenants),
         oidc: take oidc,
     )
     let config = place.Config(
@@ -1552,6 +1555,81 @@ fn namespace_write_authority(
         }
     }
     assert_pack_writes(finish_site(take harness), 3)
+    Ok(())
+}
+
+fn tenant_entry(take id: String, take token: Bytes) -> authority.Tenant {
+    let sealed = result.unwrap(secret.seal(take token, "mac"))
+    authority.Tenant(id: take id, tag: result.unwrap(authority.token_tag(sealed)))
+}
+
+fn tenant_namespace_matrix(site: Site, tenants: List[(String, Bytes)]) waits {
+    let body = binary(PACK)
+    for (id, token) in clone(tenants) {
+        let own = "/t/\(id)/p/\(PACK_NAME)"
+        assert(create(site, own, clone(token), clone(body)).status == 201)
+    }
+    for (id, token) in clone(tenants) {
+        let own = "/t/\(id)/p/\(PACK_NAME)"
+        assert(get(site, own, clone(token)).status == 200)
+        for (other, _) in [("a", "x"), ("ab", "x"), ("tenant-1", "x"), ("tenant-10", "x")] {
+            let foreign = "/t/\(other)/p/\(PACK_NAME)"
+            if other != id {
+                assert(get(site, foreign, clone(token)).status == 403)
+                assert(call(site, "HEAD", foreign, clone(token), [], b"").status == 403)
+                assert(call(site, "PUT", foreign, clone(token), [], body).status == 403)
+                assert(call(site, "DELETE", foreign, clone(token), [], b"").status == 403)
+                let missing = "/t/\(other)/p/\(ORPHAN_NAME)"
+                assert(get(site, missing, clone(token)).status == 403)
+                assert(call(site, "HEAD", missing, clone(token), [], b"").status == 403)
+            }
+        }
+        assert(get(site, pack_path(PACK_NAME), clone(token)).status == 403)
+        assert(get(site, ephemeral_pack(PR, PACK_NAME), clone(token)).status == 403)
+        assert(get(site, ephemeral_pack(OTHER_PR, PACK_NAME), clone(token)).status == 403)
+        for malformed in [
+            "/t/../a/p/\(PACK_NAME)", "/t/%2e%2e/a/p/\(PACK_NAME)", "/t//a/p/\(PACK_NAME)", "/t/a//p/\(PACK_NAME)",
+        ] {
+            assert(get(site, malformed, clone(token)).status == 400)
+            assert(call(site, "HEAD", malformed, clone(token), [], b"").status == 400)
+        }
+    }
+    for (id, token) in tenants {
+        let missing = "/t/\(id)/p/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        assert(get(site, missing, clone(token)).status == 404)
+        assert(get(site, missing, b"malformed").status == 401)
+        assert(get(site, missing, b"").status == 401)
+    }
+}
+
+@test
+fn tenant_namespace_isolation(
+    net: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut settings = site_defaults(clock)
+    settings.jwks = Some(JWKS)
+    settings.retention.orphan_grace_ms = 60000
+    settings
+        .tenants = [
+        tenant_entry("a", clone(b"tenant-a")),
+        tenant_entry("ab", clone(b"tenant-ab")),
+        tenant_entry("tenant-1", clone(b"tenant-1")),
+        tenant_entry("tenant-10", clone(b"tenant-10")),
+    ]
+    let harness = start_site_with(net, clock, random, tasks, s3.bucket.spec(123), take settings)
+    tenant_namespace_matrix(
+        harness.site,
+        [
+            ("a", clone(b"tenant-a")),
+            ("ab", clone(b"tenant-ab")),
+            ("tenant-1", clone(b"tenant-1")),
+            ("tenant-10", clone(b"tenant-10")),
+        ],
+    )
+    let _ = finish_site(take harness)
     Ok(())
 }
 

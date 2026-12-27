@@ -34,7 +34,7 @@ type Catalog: codec + send {
 
 pub type Condition: send = Absent | Match(Bytes)
 
-// Each target carries its namespace prefix, m/ or e/<namespace>/, which also
+// Each target carries its namespace prefix, m/, e/<namespace>/, or t/<tenant>/, which also
 // prefixes its Store keys, so a catalog lists only packs of its own namespace.
 pub type Target: send = PackPath(String, String) | CatalogPath(String, String, String)
 

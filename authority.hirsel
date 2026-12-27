@@ -1,8 +1,14 @@
 //! Read, write, and ephemeral namespace authorization tokens for the artifact depot.
 
-// Read is the static T2 read token, Write is T2 and Ephemeral is T1, bound by
-// the Depot to the e/<namespace>/ it derives from the credential.
-pub type Access: key = Read | Write | Ephemeral(String)
+// Read and Write are the static T2 credentials. Ephemeral is an OIDC T1
+// credential bound by the Depot to e/<namespace>/. Tenant is a credential
+// bound to exactly one persistent t/<tenant>/ namespace.
+pub type Access: key = Read | Write | Ephemeral(String) | Tenant(String)
+
+pub type Tenant: shareable + send {
+    id: String,
+    tag: Inline[u8, 32],
+}
 
 pub type Workload: shareable + send {
     repository_id: String,
@@ -32,6 +38,7 @@ pub opaque type Oidc: send {
 pub type Policy: send {
     read_token: Option[Inline[u8, 32]],
     write_token: Option[Inline[u8, 32]],
+    tenants: List[Tenant],
     oidc: Option[Oidc]
 }
 
@@ -98,7 +105,12 @@ pub fn share(p: Policy) -> Policy {
         Some(o) => Some(share_oidc(o)),
         None => None,
     }
-    Policy(read_token: p.read_token, write_token: p.write_token, oidc: take oidc)
+    Policy(
+        read_token: p.read_token,
+        write_token: p.write_token,
+        tenants: clone(p.tenants),
+        oidc: take oidc,
+    )
 }
 
 type Refresh: send {
@@ -151,6 +163,34 @@ fn token_matches(tag: Inline[u8, 32], expected: Option[Inline[u8, 32]]) -> bool 
         return false
     }
     std.hmac.equal(bytebuf.view_inline(tag, 0, 32), bytebuf.view_inline(value, 0, 32))
+}
+
+pub fn tenant_id(text: String) -> bool noalloc {
+    if text == "" || text == "." || text == ".." {
+        return false
+    }
+    for b in string.as_bytes(text) {
+        if !(b >= b'0' && b <= b'9')
+            && !(b >= b'a' && b <= b'z')
+            && !(b >= b'A' && b <= b'Z')
+            && b != b'.'
+            && b != b'_'
+            && b != b'-' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn credential_tag(value: Bytes) -> Result[Inline[u8, 32], ()] {
+    if list.len(value) != 32 {
+        return Error(())
+    }
+    let mut tag: Inline[u8, 32] = [0u8; 32]
+    for i in 0u64 .. 32 {
+        tag[i] = value[i]
+    }
+    Ok(tag)
 }
 
 fn claim(doc: std.json.Json, path: String) -> Option[String] {
@@ -242,13 +282,18 @@ pub fn authenticate(policy: Policy, req: std.http.Request, r: Region, now: u64) 
     let Ok(Some(token)) = std.http.bearer_token(req) else {
         return None
     }
+    let tag = std.hmac.sha256(token, b"hirsel.cache-server.bearer.v1")
     if policy.write_token != None || policy.read_token != None {
-        let tag = std.hmac.sha256(token, b"hirsel.cache-server.bearer.v1")
         if token_matches(tag, policy.write_token) {
             return Some(Write)
         }
         if token_matches(tag, policy.read_token) {
             return Some(Read)
+        }
+    }
+    for tenant in policy.tenants {
+        if token_matches(tag, Some(tenant.tag)) {
+            return Some(Tenant(clone(tenant.id)))
         }
     }
     let Some(oidc) = view policy.oidc else {

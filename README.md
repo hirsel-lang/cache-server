@@ -11,10 +11,10 @@ recorded during admission.
 
 | Resource | Read | Write |
 | --- | --- | --- |
-| `/m/p/<sha256>`, `/e/<ns>/p/<sha256>` | GET, byte Range, HEAD | PUT with `If-None-Match: *` |
-| `/m/c/<keyid>/<scope>`, `/e/<ns>/c/<keyid>/<scope>` | GET, byte Range, HEAD | PUT with `If-None-Match: *` to create or `If-Match: <etag>` to replace |
+| `/m/p/<sha256>`, `/e/<ns>/p/<sha256>`, `/t/<tenant>/p/<sha256>` | GET, byte Range, HEAD | PUT with `If-None-Match: *` |
+| `/m/c/<keyid>/<scope>`, `/e/<ns>/c/<keyid>/<scope>`, `/t/<tenant>/c/<keyid>/<scope>` | GET, byte Range, HEAD | PUT with `If-None-Match: *` to create or `If-Match: <etag>` to replace |
 
-`<ns>` is one or more `/`-separated segments. Every segment matches
+`<ns>` is one or more `/`-separated segments. A tenant ID is exactly one segment. Every segment matches
 `[A-Za-z0-9._-]+` and is neither `.` nor `..`. A path with a bad segment,
 an empty segment, a percent-escape or a query returns 400. A well-formed path
 that names no resource returns 404. Both resources return a strong ETag and
@@ -33,6 +33,7 @@ namespace the client claims. Any other access returns 403.
 | T2: `write_token`, or OIDC push on `write_ref` | `m/` | `m/` |
 | `read_token` | `m/` | nothing |
 | T1: OIDC `pull_request` on `refs/pull/<n>/merge` | `m/` and `e/<repository_id>/<n>/` | `e/<repository_id>/<n>/` |
+| Tenant credential | its `t/<tenant>/` namespace | its `t/<tenant>/` namespace |
 
 A T1 client sets its cache namespace to `<repository_id>/<n>`. Test verdicts
 carry the tier of the namespace they are written to: `Sentinel` in `m/` and
@@ -133,6 +134,14 @@ admission if a builder signs a logical `Kind::TestVerdict` record or a trusted
 tester signs an artifact record. The signing key determines the role, and the
 scope digest partitions catalogs within that key's namespace. The compiler
 verifies verdict evidence and provenance.
+
+Add per-tenant credentials with `tenants`. Each entry is
+`{"tenant":"<id>","credential":"<64 hex digits>"}`. `credential` is the
+HMAC tag produced by `authority.token_tag` for the bearer token. Tenant IDs are
+single validated path segments, and each credential can access only its own
+`/t/<id>/` namespace. Tenant credentials cannot read or write `m/` or OIDC
+`e/` namespaces. Keep the tags private alongside the other service
+configuration.
 
 Enable the static token grants with `static_read` and `static_write`. For
 GitHub Actions OIDC, set `oidc` with `issuer`, `audience`, `jwks`,
